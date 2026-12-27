@@ -42,7 +42,7 @@ jobs:
         run: |
           docker compose build blood
           mkdir -p dist
-          docker compose run --rm --workdir /workspace/backend blood blood build bloodprobe.main -o /workspace/dist/bloodprobe
+          docker compose run --rm --workdir /workspace/backend blood sh -lc 'blood pkg fetch && blood build bloodprobe.main -o /workspace/dist/bloodprobe'
       - name: Package and verify the checksum
         env:
           VERSION: ${{ inputs.version }}
