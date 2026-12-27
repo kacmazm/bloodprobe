@@ -31,6 +31,7 @@ jobs:
           docker compose run --rm --workdir /workspace/backend blood sh -lc '
             set -eu
             blood --version
+            blood pkg fetch
             blood check
             blood lint
             blood build bloodprobe.main -o /workspace/dist/bloodprobe
