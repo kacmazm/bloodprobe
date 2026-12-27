@@ -1,8 +1,9 @@
 # BloodProbe
 
 <p align="center">
-  <img src="assets/logo.svg" width="96" alt="BloodProbe logo">
+  <img src="assets/bloodprobe-mark.svg" width="96" alt="BloodProbe">
 </p>
+
 
 **API behavior analysis and regression testing, built in Blood.**
 
