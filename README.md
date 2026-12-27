@@ -4,6 +4,11 @@
 
 **API behavior analysis and regression testing, built in Blood.**
 
+
+https://github.com/user-attachments/assets/639d60a7-8c49-41ee-9a69-859553433874
+
+
+
 [![Watch the BloodProbe launch film](frontend/public/media/bloodprobe-launch-poster.webp)](https://kacmazm.github.io/bloodprobe/media/bloodprobe-launch-intro.mp4)
 
 [Watch the Launch Film](https://kacmazm.github.io/bloodprobe/media/bloodprobe-launch-intro.mp4) · [Live Demo](https://kacmazm.github.io/bloodprobe/demo/) · [Download Release](https://github.com/kacmazm/bloodprobe/releases)
