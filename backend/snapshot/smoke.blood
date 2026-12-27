@@ -1,0 +1,23 @@
+namespace bloodprobe.snapshot
+
+pub fn main() fails { SnapshotError, std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let captured_at_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+        let execution = bloodprobe.execution.execute(bloodprobe.core.TestRequest {
+            method: .Get,
+            url: "http://127.0.0.1:18088/fixtures/json?token=not-saved",
+            headers: [bloodprobe.core.Header { name: "Authorization", value: "Bearer not-saved" }],
+            body: .None,
+        }, bloodprobe.execution.HttpExecutionConfig.default())
+        let redaction = RedactionConfig { sensitive_query_parameters: ["token"], ..RedactionConfig.default() }
+        let snapshot = Snapshot.create("f03-smoke-${captured_at_ms}", captured_at_ms, execution, redaction)?
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f03-smoke")?
+        let root = temp.path()
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = "${root}/snapshot.json"
+        bloodprobe.snapshot.files.export_file(path, snapshot, redaction, SnapshotLimits {})?
+        let restored = bloodprobe.snapshot.files.import_file(path, redaction, SnapshotLimits {})?
+        assert restored == snapshot
+        std.sys.Stdio.write_out("BloodProbe snapshot round-trip passed\n")?
+    }
+}

@@ -1,0 +1,299 @@
+namespace bloodprobe.persistence
+
+pub const SCHEMA_VERSION: i64 = 2
+pub const DEFAULT_PAGE_SIZE: u64 = 50
+pub const MAX_PAGE_SIZE: u64 = 500
+pub const MAX_SQL_INTEGER: u64 = 9_223_372_036_854_775_807
+
+@derive(Copy, Eq, Show)
+pub enum DatabaseError {
+    MissingDatabase,
+    InvalidPath,
+    DuplicateRecord,
+    RecordNotFound,
+    CorruptRecord,
+    InvalidSnapshot,
+    ConstraintViolation,
+    UnsupportedSchemaVersion { found: i64 },
+    TransactionFailure,
+    SqlSyntax { at: u64 },
+    SqlFailure,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub created_at_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StoredSnapshot {
+    pub id: str
+    pub project_id: str
+    pub is_baseline: bool
+    pub snapshot: bloodprobe.snapshot.Snapshot
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryItem {
+    pub run_id: str
+    pub created_at_ms: u64
+    pub baseline_snapshot_id: str
+    pub candidate_snapshot_id: str
+    pub verdict: bloodprobe.regression.TestVerdict
+    pub policy_version: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryPage {
+    pub items: Vec<HistoryItem>
+    pub limit: u64
+    pub offset: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NetworkSettings {
+    pub local_api_access_enabled: bool = true,
+    pub external_api_access_enabled: bool = false,
+    pub state_changing_requests_enabled: bool = false,
+    pub authorized_origins: Vec<str> = [],
+    pub request_timeout_ms: u64 = 10_000,
+    pub max_response_bytes: u64 = 8_388_608,
+}
+
+@derive(sql.Row)
+priv struct ProjectRow { pub id: str, pub name: str, pub created_at_ms: i64 }
+
+@derive(sql.Row)
+priv struct SnapshotRow { pub id: str, pub project_id: str, pub is_baseline: i64, pub payload_json: str }
+
+@derive(sql.Row)
+priv struct HistoryRow {
+    pub run_id: str,
+    pub created_at_ms: i64,
+    pub baseline_snapshot_id: str,
+    pub candidate_snapshot_id: str,
+    pub verdict: str,
+    pub policy_version: str,
+}
+
+@derive(sql.Row)
+priv struct ReportRow { pub payload_json: str }
+
+@derive(sql.Row)
+priv struct AssertionRow { pub rule_index: i64, pub payload_json: str }
+
+@derive(sql.Row)
+priv struct NetworkSettingsRow { pub payload_json: str }
+
+pub fn initialize(_applied_at_ms: u64) needs { sql.Db } fails { DatabaseError } {
+    try {
+        let _ = sql.migrate([
+            sql.Migration {
+            version: 1,
+            name: "bloodprobe_f06_initial_schema",
+            up: "CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), CHECK(length(id) > 0), CHECK(length(name) > 0)); CREATE TABLE snapshots (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT, is_baseline INTEGER NOT NULL CHECK(is_baseline IN (0,1)), payload_json TEXT NOT NULL, CHECK(length(id) > 0)); CREATE INDEX snapshots_project_idx ON snapshots(project_id, id); CREATE TABLE comparison_runs (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT, baseline_snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE RESTRICT, candidate_snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE RESTRICT, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), CHECK(baseline_snapshot_id <> candidate_snapshot_id), CHECK(length(id) > 0)); CREATE INDEX comparison_history_idx ON comparison_runs(project_id, created_at_ms DESC, id DESC); CREATE TABLE regression_reports (run_id TEXT PRIMARY KEY NOT NULL REFERENCES comparison_runs(id) ON DELETE CASCADE, policy_version TEXT NOT NULL, verdict TEXT NOT NULL CHECK(verdict IN ('Pass','PassWithWarnings','Fail','Inconclusive')), payload_json TEXT NOT NULL); CREATE TABLE assertion_results (run_id TEXT NOT NULL REFERENCES regression_reports(run_id) ON DELETE CASCADE, rule_index INTEGER NOT NULL CHECK(rule_index >= 0), payload_json TEXT NOT NULL, PRIMARY KEY(run_id, rule_index));",
+            },
+            sql.Migration {
+                version: 2,
+                name: "bloodprobe_f10_2_network_settings",
+                up: "CREATE TABLE network_settings (id INTEGER PRIMARY KEY NOT NULL CHECK(id = 1), payload_json TEXT NOT NULL CHECK(length(payload_json) > 0));",
+            },
+        ])?
+    } catch { error => fail map_sql_error(error) }
+    let newest = try { sql.scalar<i64>("SELECT max(version) FROM schema_migrations", [])? } catch { error => fail map_sql_error(error) }
+    if newest > SCHEMA_VERSION { fail DatabaseError.UnsupportedSchemaVersion { found: newest } }
+}
+
+pub fn get_network_settings(default_settings: NetworkSettings) -> NetworkSettings needs { sql.Db } fails { DatabaseError } {
+    let encoded = std.json.encode(default_settings)
+    let _ = try { sql.exec("INSERT OR IGNORE INTO network_settings(id,payload_json) VALUES(1,?)", [sql.text(encoded)])? } catch { error => fail map_sql_error(error) }
+    let row = try { sql.query_opt<NetworkSettingsRow>("SELECT payload_json FROM network_settings WHERE id = 1", [])? } catch { error => fail map_sql_error(error) }
+    match row {
+        .Some(value) => try { std.json.decode<NetworkSettings>(value.payload_json)? } catch { std.json.Bad { .. } => fail DatabaseError.CorruptRecord },
+        .None => fail DatabaseError.MissingDatabase,
+    }
+}
+
+pub fn save_network_settings(settings: NetworkSettings) needs { sql.Db } fails { DatabaseError } {
+    let payload = std.json.encode(settings)
+    try {
+        let _ = sql.exec(
+            "INSERT INTO network_settings(id,payload_json) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            [sql.text(payload)],
+        )?
+    } catch { error => fail map_sql_error(error) }
+}
+
+pub fn create_project(project: Project) needs { sql.Db } fails { DatabaseError } {
+    if project.id.is_empty() || project.name.is_empty() { fail DatabaseError.InvalidPath }
+    if project.created_at_ms > MAX_SQL_INTEGER { fail DatabaseError.InvalidSnapshot }
+    let created = project.created_at_ms.to_i64()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO projects(id,name,created_at_ms) VALUES(?,?,?)",
+            [sql.text(project.id), sql.text(project.name), sql.int(created)],
+        )?
+    } catch { error => fail map_sql_error(error) }
+}
+
+pub fn get_project(id: str) -> Option<Project> needs { sql.Db } fails { DatabaseError } {
+    let row = try {
+        sql.query_opt<ProjectRow>("SELECT id,name,created_at_ms FROM projects WHERE id = ?", [sql.text(id)])?
+    } catch { error => fail map_sql_error(error) }
+    match row {
+        .None => Option<Project>.None,
+        .Some(value) => Option.Some(Project { id: value.id, name: value.name, created_at_ms: nonnegative(value.created_at_ms)? }),
+    }
+}
+
+pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { DatabaseError } {
+    let rows = try { sql.query_as<ProjectRow>("SELECT id,name,created_at_ms FROM projects ORDER BY name ASC,id ASC", [])? } catch { error => fail map_sql_error(error) }
+    let projects: Vec<Project> = []
+    for i in 0..rows.len() {
+        projects.push(Project { id: rows[i].id.clone(), name: rows[i].name.clone(), created_at_ms: nonnegative(rows[i].created_at_ms)? })
+    }
+    projects
+}
+
+pub fn save_snapshot(project_id: str, snapshot: view bloodprobe.snapshot.Snapshot, is_baseline: bool, redaction: bloodprobe.snapshot.RedactionConfig) needs { sql.Db } fails { DatabaseError } {
+    let payload = try { bloodprobe.snapshot.Snapshot.serialize(snapshot.to_owned(), redaction, bloodprobe.snapshot.SnapshotLimits {})? } catch { _ => fail DatabaseError.InvalidSnapshot }
+    try {
+        let _ = sql.exec(
+            "INSERT INTO snapshots(id,project_id,is_baseline,payload_json) VALUES(?,?,?,?)",
+            [sql.text(snapshot.id), sql.text(project_id), sql.int(if is_baseline { 1 } else { 0 }), sql.text(payload)],
+        )?
+    } catch { error => fail map_sql_error(error) }
+}
+
+pub fn get_snapshot(id: str, redaction: bloodprobe.snapshot.RedactionConfig) -> Option<StoredSnapshot> needs { sql.Db } fails { DatabaseError } {
+    let row = try {
+        sql.query_opt<SnapshotRow>("SELECT id,project_id,is_baseline,payload_json FROM snapshots WHERE id = ?", [sql.text(id)])?
+    } catch { error => fail map_sql_error(error) }
+    match row {
+        .None => Option<StoredSnapshot>.None,
+        .Some(value) => {
+            let snapshot = try { bloodprobe.snapshot.Snapshot.deserialize(value.payload_json, redaction, bloodprobe.snapshot.SnapshotLimits {})? } catch { _ => fail DatabaseError.CorruptRecord }
+            Option.Some(StoredSnapshot { id: value.id, project_id: value.project_id, is_baseline: value.is_baseline != 0, snapshot })
+        },
+    }
+}
+
+pub fn list_snapshots(project_id: str, limit: u64, offset: u64) -> Vec<StoredSnapshot> needs { sql.Db } fails { DatabaseError } {
+    if limit == 0 || limit > MAX_PAGE_SIZE || offset > MAX_SQL_INTEGER { fail DatabaseError.InvalidPath }
+    let exists = try { sql.query_opt<ProjectRow>("SELECT id,name,created_at_ms FROM projects WHERE id = ?", [sql.text(project_id)])? } catch { error => fail map_sql_error(error) }
+    if exists.is_none() { fail DatabaseError.RecordNotFound }
+    let rows = try {
+        sql.query_as<SnapshotRow>("SELECT id,project_id,is_baseline,payload_json FROM snapshots WHERE project_id = ? ORDER BY id ASC LIMIT ? OFFSET ?", [sql.text(project_id), sql.int(limit.to_i64()), sql.int(offset.to_i64())])?
+    } catch { error => fail map_sql_error(error) }
+    let out: Vec<StoredSnapshot> = []
+    for i in 0..rows.len() {
+        let snapshot = try { bloodprobe.snapshot.Snapshot.deserialize(rows[i].payload_json, bloodprobe.snapshot.RedactionConfig.default(), bloodprobe.snapshot.SnapshotLimits {})? } catch { _ => fail DatabaseError.CorruptRecord }
+        out.push(StoredSnapshot { id: rows[i].id.clone(), project_id: rows[i].project_id.clone(), is_baseline: rows[i].is_baseline != 0, snapshot })
+    }
+    out
+}
+
+pub fn record_analysis(
+    project_id: str,
+    run_id: str,
+    created_at_ms: u64,
+    baseline_snapshot_id: str,
+    candidate_snapshot_id: str,
+    report: view bloodprobe.regression.RegressionReport,
+) needs { sql.Db } fails { DatabaseError } {
+    if run_id.is_empty() || baseline_snapshot_id == candidate_snapshot_id { fail DatabaseError.InvalidSnapshot }
+    if report.baseline_id != baseline_snapshot_id || report.candidate_id != candidate_snapshot_id { fail DatabaseError.InvalidSnapshot }
+    if created_at_ms > MAX_SQL_INTEGER { fail DatabaseError.InvalidSnapshot }
+    let created = created_at_ms.to_i64()
+    let payload = bloodprobe.regression.RegressionReport.serialize(report.to_owned())
+    let verdict = verdict_text(report.verdict)
+    try {
+        let _: () = sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"INSERT INTO comparison_runs(id,project_id,baseline_snapshot_id,candidate_snapshot_id,created_at_ms) VALUES(${sql.text(run_id)},${sql.text(project_id)},${sql.text(baseline_snapshot_id)},${sql.text(candidate_snapshot_id)},${sql.int(created)})")?
+            let _ = tx.exec(sql"INSERT INTO regression_reports(run_id,policy_version,verdict,payload_json) VALUES(${sql.text(run_id)},${sql.text(report.policy_version)},${sql.text(verdict)},${sql.text(payload)})")?
+            for i in 0..report.assertions.len() {
+                let assertion_payload = std.json.encode(report.assertions[i])
+                let rule_index = i.to_i64()
+                let _ = tx.exec(sql"INSERT INTO assertion_results(run_id,rule_index,payload_json) VALUES(${sql.text(run_id)},${sql.int(rule_index)},${sql.text(assertion_payload)})")?
+            }
+            ()
+        })?
+    } catch { error => fail map_sql_error(error) }
+}
+
+pub fn get_report(run_id: str) -> Option<bloodprobe.regression.RegressionReport> needs { sql.Db } fails { DatabaseError } {
+    let row = try { sql.query_opt<ReportRow>("SELECT payload_json FROM regression_reports WHERE run_id = ?", [sql.text(run_id)])? } catch { error => fail map_sql_error(error) }
+    match row {
+        .None => Option<bloodprobe.regression.RegressionReport>.None,
+        .Some(value) => {
+            let report: bloodprobe.regression.RegressionReport = try { std.json.decode<bloodprobe.regression.RegressionReport>(value.payload_json)? } catch { std.json.Bad { .. } => fail DatabaseError.CorruptRecord }
+            Option.Some(report)
+        },
+    }
+}
+
+pub fn get_assertions(run_id: str) -> Vec<bloodprobe.regression.AssertionResult> needs { sql.Db } fails { DatabaseError } {
+    let rows = try { sql.query_as<AssertionRow>("SELECT rule_index,payload_json FROM assertion_results WHERE run_id = ? ORDER BY rule_index ASC", [sql.text(run_id)])? } catch { error => fail map_sql_error(error) }
+    let out: Vec<bloodprobe.regression.AssertionResult> = []
+    for i in 0..rows.len() {
+        let row: bloodprobe.regression.AssertionResult = try { std.json.decode<bloodprobe.regression.AssertionResult>(rows[i].payload_json)? } catch { std.json.Bad { .. } => fail DatabaseError.CorruptRecord }
+        out.push(row)
+    }
+    out
+}
+
+pub fn history(project_id: str, limit: u64, offset: u64) -> HistoryPage needs { sql.Db } fails { DatabaseError } {
+    if limit == 0 || limit > MAX_PAGE_SIZE { fail DatabaseError.InvalidPath }
+    if offset > MAX_SQL_INTEGER { fail DatabaseError.InvalidPath }
+    let limit_sql = limit.to_i64()
+    let offset_sql = offset.to_i64()
+    let rows = try {
+        sql.query_as<HistoryRow>(
+            "SELECT r.id AS run_id,r.created_at_ms,r.baseline_snapshot_id,r.candidate_snapshot_id,g.verdict,g.policy_version FROM comparison_runs r JOIN regression_reports g ON g.run_id = r.id WHERE r.project_id = ? ORDER BY r.created_at_ms DESC,r.id DESC LIMIT ? OFFSET ?",
+            [sql.text(project_id), sql.int(limit_sql), sql.int(offset_sql)],
+        )?
+    } catch { error => fail map_sql_error(error) }
+    let items: Vec<HistoryItem> = []
+    for i in 0..rows.len() {
+        let verdict = parse_verdict(rows[i].verdict)?
+        items.push(HistoryItem {
+            run_id: rows[i].run_id.clone(),
+            created_at_ms: nonnegative(rows[i].created_at_ms)?,
+            baseline_snapshot_id: rows[i].baseline_snapshot_id.clone(),
+            candidate_snapshot_id: rows[i].candidate_snapshot_id.clone(),
+            verdict,
+            policy_version: rows[i].policy_version.clone(),
+        })
+    }
+    HistoryPage { items, limit, offset }
+}
+
+priv fn nonnegative(value: i64) -> u64 fails { DatabaseError } {
+    if value < 0 { fail DatabaseError.CorruptRecord }
+    value.to_u64()
+}
+
+priv fn verdict_text(verdict: bloodprobe.regression.TestVerdict) -> str {
+    match verdict { .Pass => "Pass", .PassWithWarnings => "PassWithWarnings", .Fail => "Fail", .Inconclusive => "Inconclusive" }
+}
+
+priv fn parse_verdict(value: str) -> bloodprobe.regression.TestVerdict fails { DatabaseError } {
+    match value { "Pass" => .Pass, "PassWithWarnings" => .PassWithWarnings, "Fail" => .Fail, "Inconclusive" => .Inconclusive, _ => fail DatabaseError.CorruptRecord }
+}
+
+priv fn map_sql_error(error: sql.Error) -> DatabaseError {
+    match error {
+        .Connection => .MissingDatabase,
+        .Busy | .Timeout | .Transaction => .TransactionFailure,
+        .UniqueViolation => .DuplicateRecord,
+        .ForeignKeyViolation | .Constraint => .ConstraintViolation,
+        .Syntax { at } => .SqlSyntax { at },
+        .NotFound => .RecordNotFound,
+        .Decode => .CorruptRecord,
+        .MigrationMismatch { version } => .UnsupportedSchemaVersion { found: version },
+        .Usage => .InvalidPath,
+        .Internal => .SqlFailure,
+    }
+}

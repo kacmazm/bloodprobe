@@ -1,0 +1,104 @@
+namespace bloodprobe.api
+
+priv fn test_config(external: bool) -> ServerConfig {
+    ServerConfig {
+        database_path: ":memory:",
+        access_token: "synthetic-test-token-with-enough-characters",
+        allowed_hosts: ["127.0.0.1:8787"],
+        allowed_origins: ["http://127.0.0.1:8787"],
+        allowed_target_origins: ["http://127.0.0.1:18088"],
+        allow_private_targets: true,
+        allow_external_targets: external,
+    }
+}
+
+test "network origins normalize DNS HTTPS origins and reject ambiguous or userinfo URLs" {
+    assert normalize_origin("http://127.0.0.1:18088") == Option.Some("http://127.0.0.1:18088")
+    assert normalize_origin("https://DummyJson.com:443/") == Option.Some("https://dummyjson.com")
+    assert normalize_origin("https://api.example.test:8443") == Option.Some("https://api.example.test:8443")
+    assert normalize_origin("http://127.0.0.1:18088/path") is .None
+    assert normalize_origin("https://user@example.test") is .None
+    assert normalize_origin("https://@example.test") is .None
+    assert normalize_origin("https://127.000.0.1") is .None
+    assert normalize_origin("https://127.1") is .None
+    assert normalize_origin("https://2130706433") is .None
+    assert normalize_origin("https://0x7f000001") is .None
+    assert normalize_origin("https://127.0.0.1.") is .None
+    assert normalize_origin("https://127.0.0.1") is .None
+    assert normalize_origin("https://[::1]") is .None
+    assert normalize_origin("https://[2606:4700::1111]") is .None
+    assert normalize_origin("http://example.test") is .None
+    assert normalize_origin("http://127.0.0.1:0") is .None
+}
+
+test "external and state-changing access remain within operator permission" {
+    let denied = test_config(false)
+    let unsafe = bloodprobe.persistence.NetworkSettings {
+        local_api_access_enabled: true,
+        external_api_access_enabled: true,
+        authorized_origins: ["https://dummyjson.com"],
+    }
+    assert !valid_settings(denied, unsafe)
+    assert !target_allowed(denied, unsafe, bloodprobe.core.HttpMethod.Get, "https://dummyjson.com/products/1")
+    let allowed = test_config(true)
+    assert valid_settings(allowed, unsafe)
+    assert target_allowed(allowed, unsafe, bloodprobe.core.HttpMethod.Get, "https://dummyjson.com/products/1")
+    assert target_allowed(allowed, unsafe, bloodprobe.core.HttpMethod.Head, "https://dummyjson.com/products/1")
+    assert !target_allowed(allowed, unsafe, bloodprobe.core.HttpMethod.Post, "https://dummyjson.com/products/1")
+    assert !target_allowed(allowed, unsafe, bloodprobe.core.HttpMethod.Get, "https://127.0.0.1:8787/api/v1/health")
+}
+
+test "JSONPlaceholder HTTPS origin authorizes implicit and explicit default port 443" {
+    let config = test_config(true)
+    let enabled = bloodprobe.persistence.NetworkSettings {
+        external_api_access_enabled: true,
+        authorized_origins: ["https://jsonplaceholder.typicode.com"],
+    }
+    assert target_allowed(config, enabled, bloodprobe.core.HttpMethod.Get, "https://jsonplaceholder.typicode.com/posts/1")
+    assert target_allowed(config, enabled, bloodprobe.core.HttpMethod.Get, "https://jsonplaceholder.typicode.com:443/posts/1")
+    assert !target_allowed(config, enabled, bloodprobe.core.HttpMethod.Get, "https://jsonplaceholder.typicode.com:444/posts/1")
+    assert target_rejection(config, enabled, bloodprobe.core.HttpMethod.Get, "https://other.example.test/posts/1") == Option.Some("target origin is not authorized by network settings")
+
+    let disabled = bloodprobe.persistence.NetworkSettings {
+        external_api_access_enabled: false,
+        authorized_origins: ["https://jsonplaceholder.typicode.com"],
+    }
+    assert target_rejection(config, disabled, bloodprobe.core.HttpMethod.Get, "https://jsonplaceholder.typicode.com/posts/1") == Option.Some("external API access is disabled in network settings")
+    let operator_denied = test_config(false)
+    assert target_rejection(operator_denied, enabled, bloodprobe.core.HttpMethod.Get, "https://jsonplaceholder.typicode.com/posts/1") == Option.Some("external API access is disabled by server policy")
+}
+
+test "local HTTP capture requires explicit private target access and origin authorization" {
+    let config = test_config(false)
+    let settings = bloodprobe.persistence.NetworkSettings {
+        local_api_access_enabled: true,
+        authorized_origins: ["http://127.0.0.1:18088"],
+    }
+    assert target_allowed(config, settings, bloodprobe.core.HttpMethod.Get, "http://127.0.0.1:18088/demo/baseline")
+    assert !target_allowed(config, settings, bloodprobe.core.HttpMethod.Get, "http://127.0.0.1:18089/demo/baseline")
+    assert !target_allowed(config, settings, bloodprobe.core.HttpMethod.Get, "http://127.0.0.1:18088.evil.test/demo/baseline")
+    let disabled = bloodprobe.persistence.NetworkSettings { local_api_access_enabled: false, authorized_origins: ["http://127.0.0.1:18088"] }
+    assert !target_allowed(config, disabled, bloodprobe.core.HttpMethod.Get, "http://127.0.0.1:18088/demo/baseline")
+}
+
+test "external host lookup rejects private and mixed DNS answers before dialing" {
+    provide { std.sys.Dns.Memory, SafeHostLookup(false) } {
+        std.sys.DnsTable.set("public.example.test", ["93.184.216.34"])
+        assert http.HostLookup.resolve("public.example.test")? == ["93.184.216.34"]
+
+        std.sys.DnsTable.set("rebind.example.test", ["93.184.216.34", "127.0.0.1"])
+        let rebind: Option<http.FetchError> = try { let _ = http.HostLookup.resolve("rebind.example.test")?; Option.None } catch { error => Option.Some(error) }
+        assert rebind is Option.Some { value: http.FetchError.PrivateAddress { host, addr } } && host == "rebind.example.test" && addr == "127.0.0.1"
+
+        std.sys.DnsTable.set("private.example.test", ["10.20.30.40"])
+        let private_result: Option<http.FetchError> = try { let _ = http.HostLookup.resolve("private.example.test")?; Option.None } catch { error => Option.Some(error) }
+        assert private_result is Option.Some { value: http.FetchError.PrivateAddress { .. } }
+    }
+}
+
+test "explicit local IP targets remain operator-gated while external IP literals are rejected" {
+    provide { std.sys.Dns.Memory, SafeHostLookup(true) } {
+        assert http.HostLookup.resolve("127.0.0.1")? == ["127.0.0.1"]
+    }
+    assert normalize_origin("https://169.254.169.254") is .None
+}

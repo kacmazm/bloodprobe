@@ -1,0 +1,33 @@
+namespace bloodprobe.regression
+
+pub fn main() fails { std.sys.IoError, bloodprobe.snapshot.SnapshotError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let before_result = bloodprobe.execution.execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None,
+        }, bloodprobe.execution.HttpExecutionConfig.default())
+        let after_result = bloodprobe.execution.execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None,
+        }, bloodprobe.execution.HttpExecutionConfig.default())
+        let baseline = bloodprobe.snapshot.Snapshot.create("f05-before", 1, before_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let candidate = bloodprobe.snapshot.Snapshot.create("f05-after", 2, after_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let report = evaluate(
+            baseline,
+            candidate,
+            RegressionPolicy.default(),
+            [
+                AssertionRule.ExpectedStatus { status: 200 },
+                AssertionRule.JsonPathExists { path: "/ok" },
+                AssertionRule.JsonValueEquals { path: "/ok", expected_json: "true" },
+                AssertionRule.JsonTypeIs { path: "/ok", expected_type: .Boolean },
+                AssertionRule.RequiredHeader { name: "Content-Type" },
+                AssertionRule.DurationBudget { max_ms: 5000 },
+            ],
+            bloodprobe.comparison.CompareOptions.default(),
+            bloodprobe.snapshot.RedactionConfig.default(),
+        )
+        assert report.verdict == TestVerdict.Pass
+        let serialized = RegressionReport.serialize(report)
+        assert serialized.contains("f05-before")
+        std.sys.Stdio.write_out("BloodProbe HTTP-to-regression smoke passed (${report.assertions.len()} assertions)\n")?
+    }
+}

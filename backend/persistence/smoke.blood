@@ -1,0 +1,47 @@
+namespace bloodprobe.persistence
+
+pub fn main() fails { std.sys.IoError, sql.Error, bloodprobe.snapshot.SnapshotError, DatabaseError } {
+    provide { std.sys.Host } {
+        let path = "/tmp/bloodprobe-f06-smoke.sqlite"
+        let baseline_result = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            bloodprobe.execution.execute(bloodprobe.core.TestRequest { method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None }, bloodprobe.execution.HttpExecutionConfig.default())
+        }
+        let passing_result = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            bloodprobe.execution.execute(bloodprobe.core.TestRequest { method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None }, bloodprobe.execution.HttpExecutionConfig.default())
+        }
+        let failing_result = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            bloodprobe.execution.execute(bloodprobe.core.TestRequest { method: .Get, url: "http://127.0.0.1:18088/fixtures/not-found", headers: [], body: .None }, bloodprobe.execution.HttpExecutionConfig.default())
+        }
+        let baseline = bloodprobe.snapshot.Snapshot.create("f06-baseline", 1, baseline_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let passing = bloodprobe.snapshot.Snapshot.create("f06-pass", 2, passing_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let failing = bloodprobe.snapshot.Snapshot.create("f06-fail", 3, failing_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let pass_report = bloodprobe.regression.evaluate(baseline, passing, bloodprobe.regression.RegressionPolicy.default(), [bloodprobe.regression.AssertionRule.ExpectedStatus { status: 200 }], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+        let fail_report = bloodprobe.regression.evaluate(baseline, failing, bloodprobe.regression.RegressionPolicy.default(), [bloodprobe.regression.AssertionRule.ExpectedStatus { status: 200 }], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+        {
+            provide { sql.sqlite.Open(path, .{}) } {
+                initialize(10)?
+                create_project(Project { id: "f06-project", name: "smoke", created_at_ms: 10 })?
+                save_snapshot("f06-project", baseline, true, bloodprobe.snapshot.RedactionConfig.default())?
+                save_snapshot("f06-project", passing, false, bloodprobe.snapshot.RedactionConfig.default())?
+                save_snapshot("f06-project", failing, false, bloodprobe.snapshot.RedactionConfig.default())?
+                record_analysis("f06-project", "run-pass", 20, "f06-baseline", "f06-pass", pass_report)?
+                record_analysis("f06-project", "run-fail", 21, "f06-baseline", "f06-fail", fail_report)?
+            }
+        }
+        {
+            provide { sql.sqlite.Open(path, .{}) } {
+                initialize(11)?
+                assert get_project("f06-project")?.is_some()
+                let stored_pass = get_report("run-pass")?
+                let stored_fail = get_report("run-fail")?
+                let pass_ok = match stored_pass { .Some(report) => report.verdict == .Pass, .None => false }
+                let fail_ok = match stored_fail { .Some(report) => report.verdict == .Fail, .None => false }
+                assert pass_ok && fail_ok
+                assert get_snapshot("f06-baseline", bloodprobe.snapshot.RedactionConfig.default())?.is_some()
+                assert get_assertions("run-fail")?.len() == 1
+                assert history("f06-project", 10, 0)?.items.len() == 2
+            }
+        }
+        std.sys.Stdio.write_out("BloodProbe HTTP-to-SQLite persistence smoke passed (Pass and Fail recovered after reopen)\n")?
+    }
+}

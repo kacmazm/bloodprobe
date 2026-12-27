@@ -1,0 +1,213 @@
+namespace bloodprobe.execution
+
+test "local HTTP fixture returns successful text response and preserves query" {
+    let input = bloodprobe.core.TestRequest {
+        method: .Get,
+        url: "http://127.0.0.1:18088/fixtures/ok?probe=local",
+        headers: [],
+        body: .None,
+    }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let result = execute(input, HttpExecutionConfig.default())
+        match result.outcome {
+            .Response(response) => {
+                assert response.status_code == 200
+                assert response.body == "fixture-ok"
+            },
+            .Failed(_) => assert false,
+        }
+        let json_result = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        match json_result.outcome {
+            .Response(response) => assert response.body == "{\"ok\":true}",
+            .Failed(_) => assert false,
+        }
+    }
+}
+
+test "HTTP 404 and 500 remain response outcomes" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let not_found = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/not-found", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        let server_error = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/server-error", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        match not_found.outcome {
+            .Response(response) => assert response.status_code == 404,
+            .Failed(_) => assert false,
+        }
+        match server_error.outcome {
+            .Response(response) => assert response.status_code == 500,
+            .Failed(_) => assert false,
+        }
+    }
+}
+
+test "redirect is returned without following it" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let result = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/redirect", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        match result.outcome {
+            .Response(response) => {
+                assert response.status_code == 302
+                assert response.body == "redirect-stays-here"
+                assert response.headers.len() > 0
+            },
+            .Failed(_) => assert false,
+        }
+    }
+}
+
+test "duplicate headers survive and oversized body fails without truncation" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let headers_result = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/headers", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        match headers_result.outcome {
+            .Response(response) => {
+                let values: Vec<str> = []
+                for i in 0..response.headers.len() {
+                    if response.headers[i].name == "X-Fixture" { values.push(response.headers[i].value.clone()) }
+                }
+                assert values.len() == 2
+            },
+            .Failed(_) => assert false,
+        }
+        let limited = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/large", headers: [], body: .None,
+        }, HttpExecutionConfig { max_response_bytes: 3, ..HttpExecutionConfig.default() })
+        assert limited.outcome == .Failed(.ResponseTooLarge { max_bytes: 3, observed_bytes: 10 })
+    }
+}
+
+test "POST request body is sent through the live HTTP client" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let result = execute(bloodprobe.core.TestRequest {
+            method: .Post,
+            url: "http://127.0.0.1:18088/fixtures/post?kind=json",
+            headers: [
+                bloodprobe.core.Header { name: "content-type", value: "application/json" },
+                bloodprobe.core.Header { name: "X-Fixture-Request", value: "present" },
+            ],
+            body: .Some("{\"active\":true}"),
+        }, HttpExecutionConfig.default())
+        match result.outcome {
+            .Response(response) => {
+                assert response.status_code == 201
+                assert response.body == "posted"
+            },
+            .Failed(_) => assert false,
+        }
+    }
+}
+
+test "empty response body is retained" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let empty = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/empty", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        match empty.outcome {
+            .Response(response) => { assert response.status_code == 204; assert response.body == "" },
+            .Failed(_) => assert false,
+        }
+    }
+}
+
+test "all seven domain methods map to the official HTTP methods" {
+    assert to_http_method(.Get) == http.Method.Get
+    assert to_http_method(.Post) == http.Method.Post
+    assert to_http_method(.Put) == http.Method.Put
+    assert to_http_method(.Patch) == http.Method.Patch
+    assert to_http_method(.Delete) == http.Method.Delete
+    assert to_http_method(.Head) == http.Method.Head
+    assert to_http_method(.Options) == http.Method.Options
+}
+
+test "invalid URL and connection failure are typed outcomes" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let invalid = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "not a URL", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        let disconnected = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18089/unbound", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        assert invalid.outcome == .Failed(.InvalidUrl)
+        assert disconnected.outcome == .Failed(.ConnectionFailure)
+    }
+}
+
+test "configured timeout is represented as an execution failure" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(
+        .Err { kind: .Timeout { phase: .Total } }
+    )) } {
+        let result = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://fixture.test/wait", headers: [], body: .None,
+        }, HttpExecutionConfig { total_timeout_ms: 7, ..HttpExecutionConfig.default() })
+        assert result.outcome == .Failed(.Timeout { timeout_ms: 7 })
+    }
+}
+
+test "real delayed socket times out, cleans up, and the client remains usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let (result, delayed_server_completed) = scope {
+            let worker = fork {
+                let accepted = try { Option.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+                match move accepted {
+                    .None => false,
+                    .Some(peer) => {
+                        defer std.sys.Net.close_quiet(move peer)
+                        let request_bytes = std.bytes.Bytes.with_capacity(1024u64)
+                        let first_read = try { std.sys.Net.recv(peer, mut request_bytes)? } catch { std.sys.IoError { .. } => 0u64 }
+                        if first_read == 0u64 { false } else {
+                            // Deliberately withhold response headers. The client timeout must close
+                            // the socket, which wakes this read with EOF and verifies cleanup.
+                            let eof = false
+                            while !eof {
+                                let more = std.bytes.Bytes.with_capacity(1024u64)
+                                let n = try { std.sys.Net.recv(peer, mut more)? } catch { std.sys.IoError { .. } => 0u64 }
+                                if n == 0u64 { eof = true }
+                            }
+                            eof
+                        }
+                    },
+                }
+            }
+            let timed = execute(bloodprobe.core.TestRequest {
+                method: .Get,
+                url: "http://127.0.0.1:${port}/delayed",
+                headers: [],
+                body: .None,
+            }, HttpExecutionConfig {
+                connect_timeout_ms: 500,
+                headers_timeout_ms: 75,
+                total_timeout_ms: 150,
+                idle_timeout_ms: 75,
+                ..HttpExecutionConfig.default(),
+            })
+            (timed, std.tasks.Task.join_ok<bool>(move worker))
+        }
+
+        assert result.outcome == .Failed(.Timeout { timeout_ms: 75 })
+        assert delayed_server_completed
+        assert http.ClientFetchCtrl.open_body_count() == 0u64
+
+        let next = execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/ok", headers: [], body: .None,
+        }, HttpExecutionConfig.default())
+        match next.outcome {
+            .Response(response) => assert response.status_code == 200 && response.body == "fixture-ok",
+            .Failed(_) => assert false,
+        }
+        assert http.ClientFetchCtrl.open_body_count() == 0u64
+    }
+}

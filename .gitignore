@@ -1,0 +1,37 @@
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+*.local.json
+bloodprobe.json
+bloodprobe-api.json
+.bloodprobe-*.json
+
+# Generated databases, runtime state, and temporary logs
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.log
+*.tmp
+
+# Build products and caches
+dist/
+target/
+node_modules/
+frontend/dist/
+frontend/node_modules/
+frontend/tsconfig.tsbuildinfo
+coverage/
+playwright-report/
+test-results/
+.vite/
+.DS_Store
+
+# Docker and Blood compiler/package caches
+.blood/
+.cache/

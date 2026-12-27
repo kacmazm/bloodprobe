@@ -1,0 +1,253 @@
+namespace bloodprobe.regression
+
+priv fn response_snapshot(id: str, status: u16, body: str, headers: Vec<bloodprobe.core.Header>, duration_ms: u64) -> bloodprobe.snapshot.Snapshot fails { bloodprobe.snapshot.SnapshotError } {
+    bloodprobe.snapshot.Snapshot.create(id, 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test/resource", headers: [], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: status, body: body.clone(), headers: headers.clone() }),
+        duration_ms,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+}
+
+priv fn run_pair(left: str, right: str, assertions: Vec<AssertionRule>) -> RegressionReport fails { bloodprobe.snapshot.SnapshotError } {
+    evaluate(
+        response_snapshot("baseline", 200, left, [], 4)?,
+        response_snapshot("candidate", 200, right, [], 5)?,
+        RegressionPolicy.default(), assertions,
+        bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default(),
+    )
+}
+
+test "severity and verdict remain distinct typed classifications" {
+    let severity: RegressionSeverity = .Error
+    let verdict: TestVerdict = .Fail
+    assert severity == RegressionSeverity.Error
+    assert verdict == TestVerdict.Fail
+}
+
+test "identical snapshots pass" {
+    let report = run_pair("{\"ok\":true}", "{\"ok\":true}", [])?
+    assert report.verdict == .Pass
+    assert report.differences.len() == 0
+}
+
+test "removed JSON field is a policy-defined contract failure" {
+    let report = run_pair("{\"required\":1}", "{}", [])?
+    assert report.verdict == .Fail
+    assert report.differences.len() == 1
+    assert report.differences[0].category == .JsonFieldRemoved
+    assert report.differences[0].breaks_contract
+}
+
+test "added optional JSON field is informational and not a breaking failure" {
+    let report = run_pair("{}", "{\"optional\":true}", [])?
+    assert report.verdict == .Pass
+    assert report.differences[0].severity == .Info
+    assert !report.differences[0].breaks_contract
+}
+
+test "changed data type is detected and policy classified" {
+    let report = run_pair("{\"value\":1}", "{\"value\":\"1\"}", [])?
+    assert report.verdict == .Fail
+    assert report.differences[0].difference.kind == .JsonTypeChanged
+    assert report.differences[0].category == .JsonTypeChanged
+}
+
+test "array item changes use the array structure policy" {
+    let report = run_pair("[1,2]", "[1]", [])?
+    assert report.verdict == .Fail
+    assert report.differences[0].category == .ArrayStructure
+    assert report.differences[0].severity == .Error
+}
+
+test "HTTP status assertion fails even when baseline and candidate match" {
+    let report = run_pair("{\"ok\":true}", "{\"ok\":true}", [AssertionRule.ExpectedStatus { status: 201 }])?
+    assert report.differences.len() == 0
+    assert report.assertions[0].verdict == .Fail
+    assert report.verdict == .Fail
+}
+
+test "missing JSON Pointer path fails explicitly" {
+    let report = run_pair("{\"present\":1}", "{\"present\":1}", [AssertionRule.JsonPathExists { path: "/missing" }])?
+    assert report.assertions[0].verdict == .Fail
+    assert report.assertions[0].explanation.contains("does not exist")
+}
+
+test "JSON equality is semantic and expected JSON type is checked" {
+    let report = run_pair(
+        "{\"value\":{\"a\":1,\"b\":true}}",
+        "{\"value\":{ \"b\":true, \"a\":1 }}",
+        [
+            AssertionRule.JsonValueEquals { path: "/value", expected_json: "{\"b\":true,\"a\":1}" },
+            AssertionRule.JsonTypeIs { path: "/value", expected_type: .Object },
+            AssertionRule.JsonTypeIs { path: "/value/a", expected_type: .Number },
+        ],
+    )?
+    assert report.verdict == .Pass
+    assert report.assertions[0].verdict == .Pass
+    assert report.assertions[1].verdict == .Pass
+    assert report.assertions[2].verdict == .Pass
+}
+
+test "missing and repeated response headers are evaluated deterministically" {
+    let headers: Vec<bloodprobe.core.Header> = [
+        bloodprobe.core.Header { name: "X-Repeat", value: "first" },
+        bloodprobe.core.Header { name: "x-repeat", value: "second" },
+    ]
+    let candidate = response_snapshot("candidate", 200, "ok", headers, 1)?
+    let baseline = response_snapshot("baseline", 200, "ok", [], 1)?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [
+        AssertionRule.RequiredHeader { name: "X-REPEAT" },
+        AssertionRule.HeaderValueEquals { name: "x-repeat", expected: "second" },
+        AssertionRule.RequiredHeader { name: "missing" },
+    ], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.assertions[0].verdict == .Pass
+    assert report.assertions[1].verdict == .Pass
+    assert report.assertions[2].verdict == .Fail
+    assert report.verdict == .Fail
+}
+
+test "explicit execution duration budget is a threshold assertion" {
+    let report = run_pair("ok", "ok", [AssertionRule.DurationBudget { max_ms: 3 }])?
+    assert report.assertions[0].verdict == .Fail
+    assert report.assertions[0].explanation.contains("explicit budget")
+}
+
+test "severity overrides are ordered and the last matching policy rule wins" {
+    let policy = RegressionPolicy {
+        version: "custom-7",
+        rules: [
+            PolicyRule { category: .JsonValueChanged, severity: .Error, breaks_contract: true },
+            PolicyRule { category: .JsonValueChanged, severity: .Warning, breaks_contract: false },
+        ],
+    }
+    let baseline = response_snapshot("baseline", 200, "{\"x\":1}", [], 1)?
+    let candidate = response_snapshot("candidate", 200, "{\"x\":2}", [], 1)?
+    let report = evaluate(baseline, candidate, policy, [], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.verdict == .PassWithWarnings
+    assert report.policy_version == "custom-7"
+    assert report.differences[0].severity == .Warning
+    assert !report.differences[0].breaks_contract
+}
+
+test "multiple simultaneous regressions produce severity counts" {
+    let baseline = response_snapshot("baseline", 200, "{\"removed\":1,\"type\":1,\"value\":1}", [], 1)?
+    let candidate = response_snapshot("candidate", 500, "{\"type\":\"one\",\"value\":2}", [], 1)?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.verdict == .Fail
+    assert report.severity_counts.error == 3
+    assert report.severity_counts.warning == 1
+    assert report.differences.len() == 4
+}
+
+test "failed baseline is inconclusive and cannot yield a pass" {
+    let baseline = bloodprobe.snapshot.Snapshot.create("baseline-failed", 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [], body: .None },
+        outcome: .Failed(.ConnectionFailure), duration_ms: 0,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let candidate = response_snapshot("candidate", 200, "ok", [], 1)?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [AssertionRule.ExpectedStatus { status: 200 }], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.verdict == .Inconclusive
+    assert report.assertions[0].verdict == .Pass
+    assert report.explanations[0].contains("Baseline execution failed")
+}
+
+test "comparison limits yield an inconclusive report" {
+    let baseline = response_snapshot("baseline", 200, "{}", [], 1)?
+    let candidate = response_snapshot("candidate", 200, "{}", [], 1)?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [], bloodprobe.comparison.CompareOptions { max_input_bytes: 1 }, bloodprobe.snapshot.RedactionConfig.default())
+    assert report.verdict == .Inconclusive
+    assert report.comparison_error.is_some()
+}
+
+test "report records applied ignored headers while preserving body differences" {
+    let baseline = response_snapshot("baseline-volatile", 200, "{\"ok\":true}", [bloodprobe.core.Header { name: "Date", value: "old" }, bloodprobe.core.Header { name: "X-Contract", value: "v1" }], 1)?
+    let candidate = response_snapshot("candidate-volatile", 200, "{\"ok\":false}", [bloodprobe.core.Header { name: "date", value: "new" }, bloodprobe.core.Header { name: "X-Contract", value: "v1" }], 1)?
+    let options = bloodprobe.comparison.CompareOptions { ignored_headers: ["DATE"] }
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [], options, bloodprobe.snapshot.RedactionConfig.default())
+    assert report.ignored_headers == ["DATE"]
+    assert report.differences.len() == 1
+    assert report.differences[0].difference.path == "/response/body/ok"
+}
+
+test "malformed comparison input is included as an inconclusive engine error" {
+    let baseline = response_snapshot("baseline", 200, "{broken", [], 1)?
+    let candidate = response_snapshot("candidate", 200, "{}", [], 1)?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.verdict == .Inconclusive
+    assert report.comparison_error.is_some()
+    assert report.explanations[0].contains("Semantic comparison failed")
+}
+
+test "execution error changes are classified and never pass by default" {
+    let baseline = bloodprobe.snapshot.Snapshot.create("baseline-error", 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [], body: .None },
+        outcome: .Failed(.ConnectionFailure), duration_ms: 1,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let candidate = bloodprobe.snapshot.Snapshot.create("candidate-error", 2, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [], body: .None },
+        outcome: .Failed(.InvalidUrl), duration_ms: 1,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.verdict == .Inconclusive
+    assert report.differences.len() == 0
+    let classified = classify([bloodprobe.comparison.Difference {
+        kind: .ExecutionErrorChanged, path: "/outcome/error", before: .Some("ConnectionFailure"), after: .Some("InvalidUrl"),
+    }], RegressionPolicy.default())
+    assert classified[0].category == .ExecutionErrorChange
+    assert classified[0].breaks_contract
+}
+
+test "response-to-transport-error transition is a critical contract failure" {
+    let baseline = response_snapshot("baseline", 200, "ok", [], 1)?
+    let candidate = bloodprobe.snapshot.Snapshot.create("candidate", 2, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [], body: .None },
+        outcome: .Failed(.ConnectionFailure), duration_ms: 2,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.verdict == .Fail
+    assert report.differences[0].category == .ResponseErrorTransition
+    assert report.differences[0].severity == .Critical
+}
+
+test "redacted and unavailable assertion values are inconclusive" {
+    let candidate = bloodprobe.snapshot.Snapshot.create("candidate", 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: 200, headers: [], body: "{\"password\":\"private\"}" }), duration_ms: 1,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let baseline = response_snapshot("baseline", 200, "{}", [], 1)?
+    let redaction = bloodprobe.snapshot.RedactionConfig { sensitive_json_fields: ["password"] }
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [AssertionRule.JsonValueEquals { path: "/password", expected_json: "\"private\"" }], bloodprobe.comparison.CompareOptions.default(), redaction)
+    assert report.assertions[0].verdict == .Inconclusive
+    assert !std.text.show(report).contains("private")
+    let failed = bloodprobe.snapshot.Snapshot.create("failed", 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [], body: .None },
+        outcome: .Failed(.Timeout { timeout_ms: 10 }), duration_ms: 10,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let unavailable = evaluate(response_snapshot("b", 200, "{}", [], 1)?, failed, RegressionPolicy.default(), [AssertionRule.JsonPathExists { path: "/missing" }], bloodprobe.comparison.CompareOptions.default(), redaction)
+    assert unavailable.assertions[0].verdict == .Inconclusive
+}
+
+test "redacted response header values are inconclusive for value assertions" {
+    let candidate = response_snapshot("candidate", 200, "ok", [bloodprobe.core.Header { name: "Authorization", value: "Bearer private" }], 1)?
+    let baseline = response_snapshot("baseline", 200, "ok", [], 1)?
+    let report = evaluate(baseline, candidate, RegressionPolicy.default(), [AssertionRule.HeaderValueEquals { name: "Authorization", expected: "Bearer private" }], bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert report.assertions[0].verdict == .Inconclusive
+    assert !std.text.show(report).contains("Bearer private")
+}
+
+test "report and verdict ordering are deterministic" {
+    let baseline = response_snapshot("baseline", 200, "{\"z\":1,\"a\":1}", [], 1)?
+    let candidate = response_snapshot("candidate", 200, "{\"z\":2,\"a\":2}", [], 1)?
+    let rules: Vec<AssertionRule> = [AssertionRule.JsonPathExists { path: "/z" }, AssertionRule.ExpectedStatus { status: 200 }]
+    let first = evaluate(baseline, candidate, RegressionPolicy.default(), rules, bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    let second = evaluate(baseline, candidate, RegressionPolicy.default(), rules, bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())
+    assert first == second
+    assert RegressionReport.serialize(first) == RegressionReport.serialize(second)
+    assert first.differences[0].difference.path == "/response/body/a"
+}
+
+test "empty difference list with a failing assertion fails the verdict" {
+    let report = run_pair("{\"ok\":true}", "{\"ok\":true}", [AssertionRule.JsonValueEquals { path: "/ok", expected_json: "false" }])?
+    assert report.differences.len() == 0
+    assert report.verdict == .Fail
+}

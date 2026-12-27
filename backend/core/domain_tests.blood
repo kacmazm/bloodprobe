@@ -1,0 +1,71 @@
+namespace bloodprobe.core
+
+test "HTTP method is a typed value" {
+    let method: HttpMethod = .Post
+    assert method == HttpMethod.Post
+}
+
+test "request and response retain their declared data" {
+    let request = TestRequest {
+        method: .Post,
+        url: "https://example.test/items",
+        headers: [Header { name: "content-type", value: "application/json" }],
+        body: .Some("{\"name\":\"Ada\"}"),
+    }
+    let response = HttpResponse {
+        status_code: 201,
+        headers: [Header { name: "content-type", value: "application/json" }],
+        body: "{\"id\":7}",
+    }
+
+    assert request.method == .Post
+    assert request.url == "https://example.test/items"
+    assert request.headers.len() == 1
+    assert request.body == .Some("{\"name\":\"Ada\"}")
+    assert response.status_code == 201
+    assert response.headers.len() == 1
+    assert response.body == "{\"id\":7}"
+}
+
+test "execution result carries a typed failure outcome" {
+    let request = TestRequest {
+        method: .Get,
+        url: "https://example.test/health",
+        headers: [],
+        body: .None,
+    }
+    let result = ExecutionResult {
+        request,
+        outcome: .Failed(ExecutionError.Timeout { timeout_ms: 500 }),
+        duration_ms: 500,
+    }
+
+    assert result.outcome == .Failed(ExecutionError.Timeout { timeout_ms: 500 })
+    assert result.duration_ms == 500
+}
+
+test "execution result carries a response outcome" {
+    let request = TestRequest {
+        method: .Get,
+        url: "https://example.test/health",
+        headers: [],
+        body: .None,
+    }
+    let response = HttpResponse {
+        status_code: 200,
+        headers: [],
+        body: "ok",
+    }
+    let result = ExecutionResult {
+        request,
+        outcome: .Response(response),
+        duration_ms: 12,
+    }
+
+    assert result.outcome == .Response(HttpResponse {
+        status_code: 200,
+        headers: [],
+        body: "ok",
+    })
+    assert result.duration_ms == 12
+}

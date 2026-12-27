@@ -1,0 +1,144 @@
+namespace bloodprobe.cli
+
+priv fn invoke(binary: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(binary)
+    for i in 0..args.len() { std.sys.arg(mut command, args[i]) }
+    std.sys.Process.run_status(command)?
+}
+
+priv fn exit_code(output: view std.sys.Output) -> u8 {
+    match output.status { .Code { code } => code, .Signal { .. } | .Unknown => 255 }
+}
+
+priv fn common(db: str, tail: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["--json", "--db", db.clone()]
+    for i in 0..tail.len() { args.push(tail[i].clone()) }
+    args
+}
+
+test "compiled CLI subprocess persists full passing and failing pipeline across invocations" {
+    provide { std.sys.Host } {
+        let binary = match std.sys.Env.var("BLOODPROBE_TEST_BIN") {
+            .Some(path) => path,
+            .None => { assert false; return },
+        }
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f07-cli")?
+        let db = "${temp.path()}/bloodprobe.sqlite"
+        defer std.test.TempDir.close_quiet(move temp)
+
+        let policy_path = "${temp.path()}/policy.json"
+        let assertions_path = "${temp.path()}/assertions.json"
+        let headers_path = "${temp.path()}/headers.json"
+        let fixture_secret = "fixture-only-never-log-this-token"
+        let headers: Vec<bloodprobe.core.Header> = [bloodprobe.core.Header { name: "Authorization", value: "Bearer ${fixture_secret}" }]
+        std.sys.Fs.write(headers_path, std.bytes.of_str(std.json.encode(HeaderDocument { headers })))?
+        std.sys.Fs.write(policy_path, std.bytes.of_str(std.json.encode(bloodprobe.regression.RegressionPolicy.default())))?
+        let assertions: Vec<bloodprobe.regression.AssertionRule> = [
+            .ExpectedStatus { status: 200 },
+            .JsonPathExists { path: "/ok" },
+        ]
+        std.sys.Fs.write(assertions_path, std.bytes.of_str(std.json.encode(assertions)))?
+
+        let initialized = invoke(binary, common(db, ["init"]))?
+        assert exit_code(initialized) == 0
+        let created = invoke(binary, common(db, ["project", "create", "--id", "cli-project", "--name", "CLI project"]))?
+        assert exit_code(created) == 0
+        let listed = invoke(binary, common(db, ["project", "list"]))?
+        assert exit_code(listed) == 0 && listed.stdout.contains("cli-project")
+
+        let base = invoke(binary, common(db, ["snapshot", "--project", "cli-project", "--id", "cli-base", "--url", "http://127.0.0.1:18088/fixtures/json", "--role", "baseline", "--headers-file", headers_path.clone()]))?
+        assert exit_code(base) == 0 && !base.stdout.contains(fixture_secret)
+        let good = invoke(binary, common(db, ["snapshot", "--project", "cli-project", "--id", "cli-good", "--url", "http://127.0.0.1:18088/fixtures/json", "--role", "candidate", "--headers-file", headers_path.clone()]))?
+        assert exit_code(good) == 0 && !good.stdout.contains(fixture_secret)
+        let pass = invoke(binary, common(db, ["compare", "--project", "cli-project", "--baseline", "cli-base", "--candidate", "cli-good", "--run", "cli-pass", "--policy-file", policy_path.clone(), "--assertions-file", assertions_path.clone()]))?
+        assert exit_code(pass) == 0 && pass.stdout.contains("\"verdict\":\"Pass\"")
+
+        let bad = invoke(binary, common(db, ["snapshot", "--project", "cli-project", "--id", "cli-bad", "--url", "http://127.0.0.1:18088/fixtures/not-found", "--role", "candidate"]))?
+        assert exit_code(bad) == 0
+        let fail = invoke(binary, common(db, ["compare", "--project", "cli-project", "--baseline", "cli-base", "--candidate", "cli-bad", "--run", "cli-fail", "--assertions-file", assertions_path]))?
+        assert exit_code(fail) == 1 && fail.stdout.contains("\"verdict\":\"Fail\"")
+
+        let report = invoke(binary, common(db, ["report", "--run", "cli-fail"]))?
+        assert exit_code(report) == 1 && report.stdout.contains("\"candidate_id\":\"cli-bad\"")
+        let history_one = invoke(binary, common(db, ["history", "--project", "cli-project"]))?
+        let history_two = invoke(binary, common(db, ["history", "--project", "cli-project"]))?
+        assert exit_code(history_one) == 0 && history_one.stdout == history_two.stdout
+        assert history_one.stdout.contains("cli-pass") && history_one.stdout.contains("cli-fail")
+        let invalid_page = invoke(binary, common(db, ["history", "--project", "cli-project", "--limit", "0"]))?
+        assert exit_code(invalid_page) == 2
+        let reopened = invoke(binary, common(db, ["project", "list"]))?
+        assert exit_code(reopened) == 0 && reopened.stdout == listed.stdout
+    }
+}
+
+test "CLI blocks modifying HTTP methods unless each capture is authorized" {
+    provide { std.sys.Host } {
+        let binary = match std.sys.Env.var("BLOODPROBE_TEST_BIN") {
+            .Some(path) => path,
+            .None => { assert false; return },
+        }
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f07-auth")?
+        let db = "${temp.path()}/bloodprobe.sqlite"
+        defer std.test.TempDir.close_quiet(move temp)
+        let init = invoke(binary, common(db, ["init"]))?
+        assert exit_code(init) == 0
+        let project = invoke(binary, common(db, ["project", "create", "--id", "auth-project", "--name", "Auth project"]))?
+        assert exit_code(project) == 0
+        let blocked = invoke(binary, common(db, ["snapshot", "--project", "auth-project", "--id", "blocked", "--url", "http://127.0.0.1:18088/fixtures/post", "--role", "candidate", "--method", "POST"]))?
+        assert exit_code(blocked) == 2 && blocked.stdout.contains("--allow-modify") && blocked.stderr.is_empty()
+        let request_headers_path = "${temp.path()}/post-headers.json"
+        let request_headers: Vec<bloodprobe.core.Header> = [bloodprobe.core.Header { name: "X-Fixture-Request", value: "present" }]
+        std.sys.Fs.write(request_headers_path, std.bytes.of_str(std.json.encode(HeaderDocument { headers: request_headers })))?
+        let request_body_path = "${temp.path()}/post-body.txt"
+        std.sys.Fs.write(request_body_path, std.bytes.of_str("0123456789abcde"))?
+        let authorized = invoke(binary, common(db, ["snapshot", "--project", "auth-project", "--id", "authorized", "--url", "http://127.0.0.1:18088/fixtures/post", "--role", "candidate", "--method", "POST", "--allow-modify", "--headers-file", request_headers_path, "--body-file", request_body_path]))?
+        assert exit_code(authorized) == 0 && authorized.stdout.contains("201")
+        let query_secret = "fixture-query-secret"
+        let query_arg = "http://127.0.0.1:18088/fixtures/json?token=${query_secret}"
+        let query_blocked = invoke(binary, common(db, ["snapshot", "--project", "auth-project", "--id", "query-arg", "--url", query_arg.clone(), "--role", "candidate", "--sensitive-query", "token"]))?
+        assert exit_code(query_blocked) == 2 && !query_blocked.stdout.contains(query_secret)
+        let url_path = "${temp.path()}/request-url.txt"
+        std.sys.Fs.write(url_path, std.bytes.of_str(query_arg))?
+        let safe_url = invoke(binary, common(db, ["snapshot", "--project", "auth-project", "--id", "query-file", "--url-file", url_path, "--role", "candidate", "--sensitive-query", "token"]))?
+        assert exit_code(safe_url) == 0 && !safe_url.stdout.contains(query_secret)
+        let userinfo = invoke(binary, common(db, ["snapshot", "--project", "auth-project", "--id", "userinfo", "--url", "http://fixture-user:fixture-password@127.0.0.1:18088/fixtures/json", "--role", "candidate"]))?
+        assert exit_code(userinfo) == 2 && !userinfo.stdout.contains("fixture-password")
+    }
+}
+
+test "CLI help version and invalid command use stable process output contracts" {
+    provide { std.sys.Host } {
+        let binary = match std.sys.Env.var("BLOODPROBE_TEST_BIN") {
+            .Some(path) => path,
+            .None => { assert false; return },
+        }
+        let help = invoke(binary, ["--help"])?
+        assert exit_code(help) == 0 && help.stdout.contains("bloodprobe snapshot")
+        let version = invoke(binary, ["--json", "--version"])?
+        assert exit_code(version) == 0 && version.stdout.contains("\"version\":\"0.1.0\"")
+        let invalid = invoke(binary, ["--json", "unknown"])?
+        assert exit_code(invalid) == 2 && invalid.stderr.is_empty() && invalid.stdout.contains("\"error\"")
+    }
+}
+
+test "CLI uses exit code three for an inconclusive baseline execution" {
+    provide { std.sys.Host } {
+        let binary = match std.sys.Env.var("BLOODPROBE_TEST_BIN") {
+            .Some(path) => path,
+            .None => { assert false; return },
+        }
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f07-inconclusive")?
+        let db = "${temp.path()}/bloodprobe.sqlite"
+        defer std.test.TempDir.close_quiet(move temp)
+        let initialized = invoke(binary, common(db, ["init"]))?
+        assert exit_code(initialized) == 0
+        let project = invoke(binary, common(db, ["project", "create", "--id", "inconclusive-project", "--name", "Inconclusive project"]))?
+        assert exit_code(project) == 0
+        let failed_base = invoke(binary, common(db, ["snapshot", "--project", "inconclusive-project", "--id", "unavailable-base", "--url", "http://127.0.0.1:1/unavailable", "--role", "baseline"]))?
+        assert exit_code(failed_base) == 3
+        let candidate = invoke(binary, common(db, ["snapshot", "--project", "inconclusive-project", "--id", "available-candidate", "--url", "http://127.0.0.1:18088/fixtures/json", "--role", "candidate"]))?
+        assert exit_code(candidate) == 0
+        let comparison = invoke(binary, common(db, ["compare", "--project", "inconclusive-project", "--baseline", "unavailable-base", "--candidate", "available-candidate", "--run", "inconclusive-run"]))?
+        assert exit_code(comparison) == 3 && comparison.stdout.contains("Inconclusive")
+    }
+}

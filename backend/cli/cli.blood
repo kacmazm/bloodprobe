@@ -1,0 +1,382 @@
+namespace bloodprobe.cli
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_DATABASE: str = "bloodprobe.sqlite"
+
+@derive(Eq, Show)
+pub struct CliOutput {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HeaderDocument { pub headers: Vec<bloodprobe.core.Header> }
+
+@derive(Eq, Show, std.Json)
+priv struct ErrorDocument { pub error: str }
+
+@derive(Eq, Show, std.Json)
+priv struct SnapshotSummary {
+    pub id: str
+    pub project_id: str
+    pub baseline: bool
+    pub duration_ms: u64
+    pub outcome: str
+    pub status: Option<u16>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CompareSummary {
+    pub run_id: str
+    pub baseline_id: str
+    pub candidate_id: str
+    pub verdict: bloodprobe.regression.TestVerdict
+    pub difference_count: u64
+    pub assertion_count: u64
+}
+
+priv struct Parsed {
+    pub words: Vec<str>
+    pub json: bool
+    pub db: str
+    pub invalid: str
+}
+
+priv fn has(args: [str], wanted: str) -> bool {
+    for i in 0..args.len() { if args[i] == wanted { return true } }
+    false
+}
+
+priv fn value(args: [str], key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == key && i + 1 < args.len() { return Option.Some(args[i + 1].clone()) }
+        i += 1
+    }
+    Option<str>.None
+}
+
+priv fn required(args: [str], key: str) -> str {
+    match value(args, key) { .Some(found) => found, .None => "" }
+}
+
+priv fn options_allowed(args: [str], allowed: [str]) -> bool {
+    for i in 0..args.len() {
+        if args[i].starts_with("--") && !has(allowed, args[i]) { return false }
+    }
+    true
+}
+
+priv fn option_values_present(args: [str]) -> bool {
+    let flags: [str] = ["--db", "--name", "--id", "--project", "--url", "--url-file", "--role", "--method", "--body-file", "--headers-file", "--sensitive-query", "--sensitive-json-field", "--sensitive-header", "--baseline", "--candidate", "--run", "--policy-file", "--assertions-file", "--limit", "--offset"]
+    for i in 0..args.len() {
+        if has(flags, args[i]) && (i + 1 >= args.len() || args[i + 1].starts_with("--")) { return false }
+    }
+    true
+}
+
+priv fn repeated(args: [str], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == key { out.push(args[i + 1].clone()) }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_args(args: Vec<str>) -> Parsed needs { std.sys.Host } {
+    let words: Vec<str> = []
+    let json = false
+    let db: str = match std.sys.Env.var("BLOODPROBE_DB") { .Some(path) => path, .None => DEFAULT_DATABASE }
+    let invalid: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--json" { json = true; i += 1; continue }
+        if args[i] == "--db" {
+            if i + 1 >= args.len() { invalid = "--db requires a path"; break }
+            db = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        words.push(args[i].clone())
+        i += 1
+    }
+    Parsed { words, json, db, invalid }
+}
+
+priv fn prepare_database_path(path: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound => return }
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+}
+
+priv fn success(json: bool, human: str, json_text: str) -> CliOutput {
+    let machine = json_text.clone()
+    machine.push("\n")
+    CliOutput { exit_code: 0, stdout: if json { machine } else { human.clone() }, stderr: "" }
+}
+
+priv fn failure(json: bool, message: str, code: u8) -> CliOutput {
+    if json {
+        let machine = std.json.encode(ErrorDocument { error: message.clone() })
+        CliOutput { exit_code: code, stdout: "${machine}\n", stderr: "" }
+    } else {
+        CliOutput { exit_code: code, stdout: "", stderr: "bloodprobe: ${message}\n" }
+    }
+}
+
+priv fn help_output() -> CliOutput {
+    CliOutput {
+        exit_code: 0,
+        stdout: "BloodProbe ${VERSION}\n\nUsage: bloodprobe [--db PATH] [--json] COMMAND\n\nCommands:\n  init\n  project create --name NAME [--id ID]\n  project list\n  snapshot --project ID --id ID --url URL|--url-file PATH --role baseline|candidate [--method METHOD] [--body-file PATH] [--headers-file PATH] [--sensitive-query NAME] [--sensitive-json-field NAME] [--sensitive-header NAME] [--allow-modify]\n  compare --project ID --baseline ID --candidate ID --run ID [--policy-file PATH] [--assertions-file PATH]\n  report --run ID\n  history --project ID [--limit N] [--offset N]\n  serve --config PATH  Run the loopback REST API using a protected config file\n  --help, -h     Show this help\n  --version      Show version\n\nExamples:\n  bloodprobe --db ./local.sqlite init\n  bloodprobe --json project create --name catalog --id catalog-local\n  bloodprobe snapshot --project catalog-local --id base-1 --url http://127.0.0.1:18088/fixtures/json --role baseline\n  bloodprobe compare --project catalog-local --baseline base-1 --candidate run-1 --run diff-1\n  bloodprobe serve --config ./bloodprobe-api.json\n\nFor credentials and request bodies, use protected JSON/text files, never secret command-line values. See docs/cli.md and docs/api.md.\n",
+        stderr: "",
+    }
+}
+
+priv fn parse_method(raw: str) -> Option<bloodprobe.core.HttpMethod> {
+    match std.text.upper(raw) {
+        "GET" => Option.Some(.Get), "HEAD" => Option.Some(.Head), "POST" => Option.Some(.Post),
+        "PUT" => Option.Some(.Put), "PATCH" => Option.Some(.Patch), "DELETE" => Option.Some(.Delete),
+        "OPTIONS" => Option.Some(.Options), _ => Option<bloodprobe.core.HttpMethod>.None,
+    }
+}
+
+priv fn method_modifies(method: bloodprobe.core.HttpMethod) -> bool {
+    match method { .Post | .Put | .Patch | .Delete => true, .Get | .Head | .Options => false }
+}
+
+priv fn redaction(args: [str]) -> bloodprobe.snapshot.RedactionConfig {
+    bloodprobe.snapshot.RedactionConfig {
+        sensitive_query_parameters: repeated(args, "--sensitive-query"),
+        sensitive_json_fields: repeated(args, "--sensitive-json-field"),
+        sensitive_header_names: repeated(args, "--sensitive-header"),
+    }
+}
+
+priv fn read_url(args: [str]) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    match value(args, "--url-file") {
+        .Some(path) => std.sys.Fs.read_text(path)?.trim(),
+        .None => required(args, "--url"),
+    }
+}
+
+priv fn url_has_userinfo(url: str) -> bool {
+    let scheme_end = try { url.find("://")? } catch { std.NotFound => return false }
+    let start = scheme_end + 3
+    let slash = try { url.find_from("/", start)? } catch { std.NotFound => url.len() }
+    let query = try { url.find_from("?", start)? } catch { std.NotFound => url.len() }
+    let fragment = try { url.find_from("#", start)? } catch { std.NotFound => url.len() }
+    let end = std.num.min(std.num.min(slash, query), fragment)
+    url[start..end].contains("@")
+}
+
+priv fn read_body(args: [str]) -> Option<str> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    match value(args, "--body-file") { .Some(path) => Option.Some(std.sys.Fs.read_text(path)?), .None => Option<str>.None }
+}
+
+priv fn read_headers(args: [str]) -> Vec<bloodprobe.core.Header> needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    match value(args, "--headers-file") {
+        .Some(path) => std.json.decode<HeaderDocument>(std.sys.Fs.read_text(path)?)?.headers,
+        .None => [],
+    }
+}
+
+priv fn load_policy(args: [str]) -> bloodprobe.regression.RegressionPolicy needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    match value(args, "--policy-file") {
+        .Some(path) => std.json.decode<bloodprobe.regression.RegressionPolicy>(std.sys.Fs.read_text(path)?)?,
+        .None => bloodprobe.regression.RegressionPolicy.default(),
+    }
+}
+
+priv fn load_assertions(args: [str]) -> Vec<bloodprobe.regression.AssertionRule> needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    match value(args, "--assertions-file") {
+        .Some(path) => std.json.decode<Vec<bloodprobe.regression.AssertionRule>>(std.sys.Fs.read_text(path)?)?,
+        .None => [],
+    }
+}
+
+priv fn project_id(args: [str]) -> str { required(args, "--project") }
+
+priv fn execute_command(parsed: Parsed) -> CliOutput needs { std.sys.Host } fails { bloodprobe.persistence.DatabaseError, bloodprobe.snapshot.SnapshotError, sql.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let args: [str] = parsed.words.view_of()
+    if parsed.words.len() == 0 { return help_output() }
+    if has(args, "--help") || has(args, "-h") { return help_output() }
+    if has(args, "--version") { return success(parsed.json, "BloodProbe ${VERSION}\n", "{\"version\":\"${VERSION}\"}") }
+    if !option_values_present(args) { return failure(parsed.json, "an option is missing its value", 2) }
+    let command = parsed.words[0]
+    if command == "init" {
+        if !options_allowed(args, []) { return failure(parsed.json, "init does not accept command options", 2) }
+        prepare_database_path(parsed.db)?
+        provide { sql.sqlite.Open(parsed.db, .{}) } {
+            bloodprobe.persistence.initialize(0)?
+        }
+        return success(parsed.json, "Initialized ${parsed.db}\n", "{\"initialized\":true}")
+    }
+    if command == "project" {
+        if parsed.words.len() < 2 { return failure(parsed.json, "project requires create or list", 2) }
+        if parsed.words[1] == "create" {
+            if !options_allowed(args, ["--id", "--name"]) { return failure(parsed.json, "project create accepts only --name and --id", 2) }
+            let name = required(args, "--name")
+            if name.is_empty() { return failure(parsed.json, "project create requires --name", 2) }
+            let id = match value(args, "--id") { .Some(found) => found, .None => std.text.replace(name, " ", "-") }
+            let created_at_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+            provide { sql.sqlite.Open(parsed.db, .{}) } {
+                bloodprobe.persistence.initialize(0)?
+                bloodprobe.persistence.create_project(bloodprobe.persistence.Project { id: id.clone(), name: name.clone(), created_at_ms })?
+            }
+            let project = bloodprobe.persistence.Project { id, name, created_at_ms }
+            return success(parsed.json, "Created project ${project.id}\n", std.json.encode(project))
+        }
+        if parsed.words[1] == "list" {
+            if !options_allowed(args, []) { return failure(parsed.json, "project list does not accept command options", 2) }
+            let projects = provide { sql.sqlite.Open(parsed.db, .{}) } {
+                bloodprobe.persistence.initialize(0)?
+                bloodprobe.persistence.list_projects()?
+            }
+            let lines: str = "Projects (${projects.len()}):\n"
+            for i in 0..projects.len() { lines.push("${projects[i].id}\t${projects[i].name}\n") }
+            return success(parsed.json, lines, std.json.encode(projects))
+        }
+        return failure(parsed.json, "unknown project command", 2)
+    }
+    if command == "snapshot" {
+        if !options_allowed(args, ["--project", "--id", "--url", "--url-file", "--role", "--method", "--body-file", "--headers-file", "--sensitive-query", "--sensitive-json-field", "--sensitive-header", "--allow-modify"]) { return failure(parsed.json, "snapshot received an unknown option", 2) }
+        let project = project_id(args)
+        let id = required(args, "--id")
+        let role = required(args, "--role")
+        if project.is_empty() || id.is_empty() { return failure(parsed.json, "snapshot requires --project and --id", 2) }
+        if role != "baseline" && role != "candidate" { return failure(parsed.json, "--role must be baseline or candidate", 2) }
+        let url = read_url(args)?
+        if url.is_empty() { return failure(parsed.json, "snapshot requires --url or --url-file", 2) }
+        if url_has_userinfo(url) { return failure(parsed.json, "URL userinfo is not supported; provide credentials through --headers-file", 2) }
+        if value(args, "--url").is_some() && url.contains("?") {
+            return failure(parsed.json, "URLs with query parameters must come from --url-file so credentials are not exposed in argv", 2)
+        }
+        let method = match value(args, "--method") {
+            .Some(raw) => match parse_method(raw) { .Some(parsed_method) => parsed_method, .None => return failure(parsed.json, "unsupported HTTP method", 2) },
+            .None => bloodprobe.core.HttpMethod.Get,
+        }
+        if method_modifies(method) && !has(args, "--allow-modify") {
+            return failure(parsed.json, "modifying HTTP methods require --allow-modify; the request is sent once and never replayed", 2)
+        }
+        let headers = read_headers(args)?
+        let body = read_body(args)?
+        let request = bloodprobe.core.TestRequest { method, url, headers, body }
+        let result = provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            bloodprobe.execution.execute(request, bloodprobe.execution.HttpExecutionConfig.default())
+        }
+        let captured_at = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+        let snapshot = bloodprobe.snapshot.Snapshot.create(id, captured_at, result, redaction(args))?
+        let is_baseline = role == "baseline"
+        provide { sql.sqlite.Open(parsed.db, .{}) } {
+            bloodprobe.persistence.initialize(0)?
+            let found_project = bloodprobe.persistence.get_project(project)?
+            if found_project.is_none() { return failure(parsed.json, "project does not exist; create it with project create", 2) }
+            bloodprobe.persistence.save_snapshot(project, snapshot, is_baseline, redaction(args))?
+        }
+        let (outcome, status, snapshot_exit) = match snapshot.outcome {
+            .Response(response) => ("response", Option.Some(response.status_code), 0u8),
+            .Failed(_) => ("execution_error", Option<u16>.None, 3u8),
+        }
+        let summary = SnapshotSummary { id, project_id: project, baseline: is_baseline, duration_ms: snapshot.duration_ms, outcome, status }
+        let human_status = match status { .Some(code) => "HTTP ${code}", .None => "transport/execution failure" }
+        let output = success(parsed.json, "Saved snapshot ${summary.id}: ${human_status} (${summary.duration_ms} ms)\n", std.json.encode(summary))
+        return CliOutput { exit_code: snapshot_exit, stdout: output.stdout, stderr: output.stderr }
+    }
+    if command == "compare" {
+        if !options_allowed(args, ["--project", "--baseline", "--candidate", "--run", "--policy-file", "--assertions-file", "--sensitive-query", "--sensitive-json-field", "--sensitive-header"]) { return failure(parsed.json, "compare received an unknown option", 2) }
+        let project = project_id(args)
+        let baseline_id = required(args, "--baseline")
+        let candidate_id = required(args, "--candidate")
+        let run_id = required(args, "--run")
+        if project.is_empty() || baseline_id.is_empty() || candidate_id.is_empty() || run_id.is_empty() {
+            return failure(parsed.json, "compare requires --project, --baseline, --candidate, and --run", 2)
+        }
+        let policy = load_policy(args)?
+        if policy.version.trim().is_empty() { return failure(parsed.json, "policy version must not be empty", 2) }
+        let assertions = load_assertions(args)?
+        let report = provide { sql.sqlite.Open(parsed.db, .{}) } {
+            bloodprobe.persistence.initialize(0)?
+            let baseline_record = bloodprobe.persistence.get_snapshot(baseline_id, redaction(args))?
+            let candidate_record = bloodprobe.persistence.get_snapshot(candidate_id, redaction(args))?
+            let baseline = match baseline_record { .Some(record) => record, .None => return failure(parsed.json, "baseline snapshot was not found", 2) }
+            let candidate = match candidate_record { .Some(record) => record, .None => return failure(parsed.json, "candidate snapshot was not found", 2) }
+            if baseline.project_id != project || candidate.project_id != project { return failure(parsed.json, "snapshots do not belong to the selected project", 2) }
+            bloodprobe.regression.evaluate(baseline.snapshot, candidate.snapshot, policy, assertions, bloodprobe.comparison.CompareOptions.default(), redaction(args))
+        }
+        provide { sql.sqlite.Open(parsed.db, .{}) } {
+            bloodprobe.persistence.record_analysis(project, run_id, std.sys.Clock.wall().ns.to_u64() / 1_000_000, baseline_id, candidate_id, report)?
+        }
+        let summary = CompareSummary { run_id, baseline_id, candidate_id, verdict: report.verdict, difference_count: report.differences.len(), assertion_count: report.assertions.len() }
+        let code = match report.verdict { .Fail => 1, .Inconclusive => 3, .Pass | .PassWithWarnings => 0 }
+        let output = if parsed.json { "${std.json.encode(report)}\n" } else {
+            "Run ${summary.run_id}: ${std.text.show(summary.verdict)}; ${summary.difference_count} difference(s), ${summary.assertion_count} assertion(s)\n"
+        }
+        return CliOutput { exit_code: code, stdout: output, stderr: "" }
+    }
+    if command == "report" {
+        if !options_allowed(args, ["--run"]) { return failure(parsed.json, "report accepts only --run", 2) }
+        let run_id = required(args, "--run")
+        if run_id.is_empty() { return failure(parsed.json, "report requires --run", 2) }
+        let found = provide { sql.sqlite.Open(parsed.db, .{}) } {
+            bloodprobe.persistence.initialize(0)?
+            bloodprobe.persistence.get_report(run_id)?
+        }
+        let report = match found { .Some(value) => value, .None => return failure(parsed.json, "regression report was not found", 2) }
+        let status = std.text.show(report.verdict)
+        let code = match report.verdict { .Fail => 1, .Inconclusive => 3, .Pass | .PassWithWarnings => 0 }
+        let output = success(parsed.json, "Run ${run_id}: ${status}\n", bloodprobe.regression.RegressionReport.serialize(report))
+        return CliOutput { exit_code: code, stdout: output.stdout, stderr: output.stderr }
+    }
+    if command == "history" {
+        if !options_allowed(args, ["--project", "--limit", "--offset"]) { return failure(parsed.json, "history received an unknown option", 2) }
+        let project = project_id(args)
+        if project.is_empty() { return failure(parsed.json, "history requires --project", 2) }
+        let limit = match value(args, "--limit") { .Some(raw) => try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow => return failure(parsed.json, "--limit must be an integer", 2) }, .None => bloodprobe.persistence.DEFAULT_PAGE_SIZE }
+        let offset = match value(args, "--offset") { .Some(raw) => try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow => return failure(parsed.json, "--offset must be an integer", 2) }, .None => 0 }
+        if limit == 0 || limit > bloodprobe.persistence.MAX_PAGE_SIZE || offset > bloodprobe.persistence.MAX_SQL_INTEGER {
+            return failure(parsed.json, "history page limits must be within the supported range", 2)
+        }
+        let page = provide { sql.sqlite.Open(parsed.db, .{}) } {
+            bloodprobe.persistence.initialize(0)?
+            bloodprobe.persistence.history(project, limit, offset)?
+        }
+        let lines: str = "History (${page.items.len()}):\n"
+        for i in 0..page.items.len() {
+            let item = page.items[i]
+            lines.push("${item.run_id}\t${std.text.show(item.verdict)}\t${item.baseline_snapshot_id} -> ${item.candidate_snapshot_id}\n")
+        }
+        return success(parsed.json, lines, std.json.encode(page))
+    }
+    failure(parsed.json, "unknown command; use --help", 2)
+}
+
+pub fn run(args: Vec<str>) -> CliOutput needs { std.sys.Host } {
+    let parsed = parse_args(args)
+    if !parsed.invalid.is_empty() { return failure(parsed.json, parsed.invalid, 2) }
+    if parsed.db.is_empty() { return failure(parsed.json, "database path must not be empty", 2) }
+    if parsed.words.len() > 0 && (parsed.words[0] == "--help" || parsed.words[0] == "-h") { return help_output() }
+    if parsed.words.len() > 0 && parsed.words[0] == "--version" { return success(parsed.json, "BloodProbe ${VERSION}\n", "{\"version\":\"${VERSION}\"}") }
+    try { execute_command(parsed)? } catch {
+        bloodprobe.persistence.DatabaseError.UnsupportedSchemaVersion { found } => failure(parsed.json, "database schema version ${found} is newer than this BloodProbe", 3),
+        bloodprobe.persistence.DatabaseError.MissingDatabase => failure(parsed.json, "database connection is unavailable; check --db and initialize the database", 3),
+        bloodprobe.persistence.DatabaseError.InvalidPath => failure(parsed.json, "database path or repository argument is invalid", 3),
+        bloodprobe.persistence.DatabaseError.DuplicateRecord => failure(parsed.json, "a record with this identifier already exists; choose a new ID", 2),
+        bloodprobe.persistence.DatabaseError.RecordNotFound => failure(parsed.json, "requested database record was not found", 3),
+        bloodprobe.persistence.DatabaseError.CorruptRecord => failure(parsed.json, "database record is corrupt or incompatible", 3),
+        bloodprobe.persistence.DatabaseError.InvalidSnapshot => failure(parsed.json, "snapshot data is invalid", 3),
+        bloodprobe.persistence.DatabaseError.ConstraintViolation => failure(parsed.json, "database constraint rejected the operation", 3),
+        bloodprobe.persistence.DatabaseError.TransactionFailure => failure(parsed.json, "database transaction failed; no partial analysis was stored", 3),
+        bloodprobe.persistence.DatabaseError.SqlSyntax { .. } | bloodprobe.persistence.DatabaseError.SqlFailure => failure(parsed.json, "database query failed; check database compatibility", 3),
+        bloodprobe.snapshot.SnapshotError.InvalidIdentifier | bloodprobe.snapshot.SnapshotError.InvalidData | bloodprobe.snapshot.SnapshotError.InvalidJson | bloodprobe.snapshot.SnapshotError.InvalidUtf8 | bloodprobe.snapshot.SnapshotError.InvalidSensitiveJson | bloodprobe.snapshot.SnapshotError.BaselineExists => failure(parsed.json, "snapshot validation or redaction failed", 3),
+        bloodprobe.snapshot.SnapshotError.UnsupportedVersion { .. } => failure(parsed.json, "snapshot format version is unsupported", 3),
+        bloodprobe.snapshot.SnapshotError.TooLarge { .. } => failure(parsed.json, "snapshot exceeds the configured size limit", 3),
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.Transaction | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => failure(parsed.json, "SQLite operation failed; check the database path and schema", 3),
+        std.sys.IoError { .. } => failure(parsed.json, "file or terminal I/O failed; check path and permissions", 3),
+        std.Malformed { .. } | std.json.Bad { .. } => failure(parsed.json, "configuration file is malformed or has an unsupported shape", 2),
+    }
+}

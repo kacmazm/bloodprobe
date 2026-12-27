@@ -1,0 +1,61 @@
+namespace bloodprobe.fixtures
+
+layer F02Fixture: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/fixtures/ok", 1)?
+        b.add(.Get, "/fixtures/not-found", 2)?
+        b.add(.Get, "/fixtures/server-error", 3)?
+        b.add(.Get, "/fixtures/redirect", 4)?
+        b.add(.Get, "/fixtures/large", 5)?
+        b.add(.Get, "/fixtures/headers", 6)?
+        b.add(.Post, "/fixtures/post", 7)?
+        b.add(.Get, "/fixtures/empty", 8)?
+        b.add(.Get, "/fixtures/json", 10)?
+        b.add(.Get, "/demo/baseline", 20)?
+        b.add(.Get, "/demo/identical", 21)?
+        b.add(.Get, "/demo/reordered", 22)?
+        b.add(.Get, "/demo/added-optional", 23)?
+        b.add(.Get, "/demo/removed-field", 24)?
+        b.add(.Get, "/demo/changed-type", 25)?
+        b.add(.Get, "/demo/nested-change", 26)?
+        b.add(.Get, "/demo/status-404", 27)?
+        b.add(.Get, "/demo/status-500", 28)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            1 => http.Response.text(200, "fixture-ok"),
+            2 => http.Response.text(404, "missing"),
+            3 => http.Response.text(500, "broken"),
+            4 => http.Response.text(302, "redirect-stays-here")
+                .with_header("Location", "/fixtures/ok"),
+            5 => http.Response.text(200, "0123456789"),
+            6 => http.Response.text(200, "headers")
+                .with_added_header("X-Fixture", "first")
+                .with_added_header("X-Fixture", "second"),
+            7 => if req.header("X-Fixture-Request") == .Some("present") && req.body_bytes().len() == 15 {
+                http.Response.text(201, "posted")
+            } else {
+                http.Response.text(400, "request-not-preserved")
+            },
+            8 => http.Response.empty(204),
+            10 => http.Response.text(200, "{\"ok\":true}").with_content_type("application/json"),
+            20 | 21 => http.Response.text(200, "{\"id\":7,\"status\":\"active\",\"profile\":{\"name\":\"Mina\",\"prefs\":{\"theme\":\"dark\"}}}").with_content_type("application/json"),
+            22 => http.Response.text(200, "{\"profile\":{\"prefs\":{\"theme\":\"dark\"},\"name\":\"Mina\"},\"status\":\"active\",\"id\":7}").with_content_type("application/json"),
+            23 => http.Response.text(200, "{\"id\":7,\"status\":\"active\",\"profile\":{\"name\":\"Mina\",\"prefs\":{\"theme\":\"dark\"}},\"optional_note\":\"demo field\"}").with_content_type("application/json"),
+            24 => http.Response.text(200, "{\"id\":7,\"profile\":{\"name\":\"Mina\",\"prefs\":{\"theme\":\"dark\"}}}").with_content_type("application/json"),
+            25 => http.Response.text(200, "{\"id\":\"7\",\"status\":\"active\",\"profile\":{\"name\":\"Mina\",\"prefs\":{\"theme\":\"dark\"}}}").with_content_type("application/json"),
+            26 => http.Response.text(200, "{\"id\":7,\"status\":\"active\",\"profile\":{\"name\":\"Mina\",\"prefs\":{\"theme\":\"light\"}}}").with_content_type("application/json"),
+            27 => http.Response.text(404, "{\"error\":\"synthetic missing item\"}").with_content_type("application/json"),
+            28 => http.Response.text(500, "{\"error\":\"synthetic server failure\"}").with_content_type("application/json"),
+            _ => http.Response.text(404, "missing"),
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, F02Fixture } {
+        http.serve_with(18088, http.ServeOptions { addr: http.ANY_ADDR }, { _ => http.TickAction.Continue })?
+    }
+}

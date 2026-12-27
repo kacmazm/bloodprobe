@@ -1,0 +1,457 @@
+namespace bloodprobe.api
+
+pub const API_VERSION: str = "v1"
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1_048_576
+pub const DEFAULT_MAX_PAGE_SIZE: u64 = 100
+
+@derive(std.Json)
+pub struct ServerConfig {
+    pub database_path: str,
+    pub port: u16 = 8787,
+    pub bind_any: bool = false,
+    pub access_token: str,
+    pub static_root: Option<str> = Option.None,
+    pub allowed_hosts: Vec<str>,
+    pub allowed_origins: Vec<str>,
+    pub allowed_target_origins: Vec<str>,
+    pub allow_state_changes: bool = false,
+    pub allow_private_targets: bool = false,
+    pub allow_external_targets: bool = false,
+    pub max_request_bytes: u64 = DEFAULT_MAX_REQUEST_BYTES,
+    pub max_page_size: u64 = DEFAULT_MAX_PAGE_SIZE,
+    pub sensitive_query_parameters: Vec<str> = [],
+    pub sensitive_json_fields: Vec<str> = [],
+    pub sensitive_headers: Vec<str> = [],
+}
+
+priv fn is_ipv4_literal(text: str) -> bool {
+    let octets = text.split(".")
+    if octets.len() != 4u64 { return false }
+    for i in 0u64..4u64 {
+        let octet = octets[i]
+        if octet.is_empty() || octet.len() > 3u64 || (octet.len() > 1u64 && octet.starts_with("0")) { return false }
+        let value = try { std.num.parse_u64(octet)? } catch { std.Malformed { .. } | std.Overflow => return false }
+        if value > 255u64 { return false }
+    }
+    true
+}
+
+priv fn numeric_dotted_host(text: str) -> bool {
+    let normalized = if text.ends_with(".") { text[0..text.len() - 1u64].clone() } else { text.clone() }
+    let parts = normalized.split(".")
+    if parts.len() == 0u64 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        let _ = try { std.num.parse_u64(part)? } catch { std.Malformed { .. } | std.Overflow => return false }
+    }
+    true
+}
+
+priv fn valid_dns_hostname(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 || host.ends_with(".") || host.starts_with("0x") { return false }
+    let label_len: u64 = 0
+    let previous_hyphen: bool = false
+    for i in 0u64..host.len() {
+        let byte = std.text.byte(host, i)
+        if byte == 46u8 {
+            if label_len == 0u64 || previous_hyphen { return false }
+            label_len = 0u64
+            previous_hyphen = false
+            continue
+        }
+        let alpha = byte >= 97u8 && byte <= 122u8
+        let digit = byte >= 48u8 && byte <= 57u8
+        let hyphen = byte == 45u8
+        if !alpha && !digit && !hyphen { return false }
+        if label_len == 0u64 && hyphen { return false }
+        label_len += 1u64
+        if label_len > 63u64 { return false }
+        previous_hyphen = hyphen
+    }
+    label_len > 0u64 && !previous_hyphen
+}
+
+priv fn normalize_origin(raw: str) -> Option<str> {
+    let parsed = try { http.parse_url(raw)? } catch { http.BadUrl { .. } => return Option<str>.None }
+    if parsed.target != "/" { return Option<str>.None }
+    let origin = http.origin(parsed)
+    if parsed.scheme is http.Scheme.Http {
+        if !is_ipv4_literal(parsed.host) || !http.is_private(parsed.host) { return Option<str>.None }
+    } else if parsed.host.contains(":") || parsed.host.contains("%") || http.is_private(parsed.host)
+        || (numeric_dotted_host(parsed.host) && !is_ipv4_literal(parsed.host))
+        || (!is_ipv4_literal(parsed.host) && !valid_dns_hostname(parsed.host))
+    {
+        // The pinned dialer supports IPv4 only. Reject all IPv6 literals before they can be
+        // mistaken for DNS hostnames by the guarded resolver.
+        return Option<str>.None
+    }
+    Option.Some(origin)
+}
+
+pub fn read_config(path: str) -> ServerConfig needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let config: ServerConfig = std.json.decode<ServerConfig>(std.sys.Fs.read_text(path)?)?
+    if config.database_path.trim().is_empty() || config.access_token.len() < 32 || config.allowed_hosts.len() == 0 || config.max_request_bytes == 0 || config.max_request_bytes > 16_777_216 || config.max_page_size == 0 || config.max_page_size > bloodprobe.persistence.MAX_PAGE_SIZE {
+        fail std.Malformed { at: 0u64 }
+    }
+    for i in 0..config.allowed_hosts.len() { if config.allowed_hosts[i].is_empty() || config.allowed_hosts[i].contains("*") { fail std.Malformed { at: i } } }
+    for i in 0..config.allowed_origins.len() { if config.allowed_origins[i].is_empty() || config.allowed_origins[i].contains("*") { fail std.Malformed { at: i } } }
+    for i in 0..config.allowed_target_origins.len() {
+        let origin = config.allowed_target_origins[i]
+        if origin.contains("*") || normalize_origin(origin) != Option.Some(origin.clone()) { fail std.Malformed { at: i } }
+    }
+    config
+}
+
+pub fn load_config(path: str) -> Option<ServerConfig> needs { std.sys.Host } {
+    try { Option.Some(read_config(path)?) } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => Option<ServerConfig>.None,
+    }
+}
+
+/// Resolves DNS names once, rejects every non-global answer, and hands the same address vector to
+/// ClientFetch for dialing. Explicit private IP literals remain available only when the operator
+/// enabled local target access; the request handler still requires an exact stored origin match.
+pub layer SafeHostLookup(allow_private_literals: bool): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match http.parse_ip(host) {
+            .Some(_) => {
+                if http.is_private(host) && !allow_private_literals { fail http.FetchError.PrivateAddress { host: host.clone(), addr: host.clone() } }
+                [host.clone()]
+            },
+            .None => {
+                let addresses = try { std.sys.Dns.resolve(host)? } catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+                if addresses.len() == 0u64 { fail http.FetchError.NoAddress { host: host.clone() } }
+                for address in addresses {
+                    if http.parse_ip(address) is .None { fail http.FetchError.BadAddress { addr: address.clone() } }
+                    if http.is_private(address) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: address.clone() } }
+                }
+                addresses
+            },
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ApiError { pub error: str }
+
+@derive(Eq, Show, std.Json)
+priv struct Health { pub status: str, pub api_version: str }
+
+@derive(Eq, Show, std.Json)
+priv struct ProjectInput { pub id: str, pub name: str }
+
+@derive(Eq, Show, std.Json)
+priv struct CaptureInput {
+    pub id: str,
+    pub method: str,
+    pub url: str,
+    pub role: str,
+    pub headers: Vec<bloodprobe.core.Header> = [],
+    pub body: Option<str> = Option.None,
+    pub allow_modify: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CompareInput {
+    pub run_id: str,
+    pub baseline_id: str,
+    pub candidate_id: str,
+    pub policy: Option<bloodprobe.regression.RegressionPolicy> = Option.None,
+    pub assertions: Vec<bloodprobe.regression.AssertionRule> = [],
+    pub compare_options: bloodprobe.comparison.CompareOptions = bloodprobe.comparison.CompareOptions {},
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NetworkSettingsView {
+    pub settings: bloodprobe.persistence.NetworkSettings,
+    pub local_access_permitted: bool,
+    pub external_access_permitted: bool,
+    pub state_changes_permitted: bool,
+}
+
+@derive(Copy)
+priv struct ApiRoutes {}
+
+@derive(Eq, Show, std.Json)
+priv struct SnapshotPage {
+    pub items: Vec<bloodprobe.persistence.StoredSnapshot>,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+@derive(Copy)
+priv struct PageArgs { pub limit: u64, pub offset: u64 }
+
+priv fn listed(values: Vec<str>, value: str) -> bool {
+    for i in 0..values.len() { if values[i] == value { return true } }
+    false
+}
+
+priv fn query_value(req: http.Request, name: str) -> Option<str> {
+    let query = try { std.text.from_utf8_slice(req.query())? } catch { std.Malformed { .. } => return Option<str>.None }
+    let at: u64 = 0
+    while at < query.len() {
+        let end = try { query.find_from("&", at)? } catch { std.NotFound => query.len() }
+        let item = query[at..end]
+        let eq = try { item.find("=")? } catch { std.NotFound => item.len() }
+        if item[0..eq] == name { return Option.Some(item[eq + 1..item.len()].clone()) }
+        if end == query.len() { break }
+        at = end + 1
+    }
+    Option<str>.None
+}
+
+priv fn page_args(req: http.Request, config: ServerConfig) -> Option<PageArgs> {
+    let default_limit = if config.max_page_size < 50 { config.max_page_size } else { 50u64 }
+    let limit = match query_value(req, "limit") {
+        .Some(raw) => try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow => return Option<PageArgs>.None },
+        .None => default_limit,
+    }
+    let offset = match query_value(req, "offset") {
+        .Some(raw) => try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow => return Option<PageArgs>.None },
+        .None => 0u64,
+    }
+    if limit == 0 || limit > config.max_page_size || offset > bloodprobe.persistence.MAX_SQL_INTEGER { return Option<PageArgs>.None }
+    Option.Some(PageArgs { limit, offset })
+}
+
+priv fn json_error(status: u16, move message: str) -> http.Response {
+    http.Response.json(status, ApiError { error: move message })
+}
+
+priv fn database_error(_error: bloodprobe.persistence.DatabaseError, move message: str) -> http.Response {
+    json_error(500u16, move message)
+}
+
+priv fn snapshot_error(_error: bloodprobe.snapshot.SnapshotError) -> http.Response {
+    json_error(422u16, "snapshot validation or redaction failed")
+}
+
+priv fn method(raw: str) -> Option<bloodprobe.core.HttpMethod> {
+    match std.text.upper(raw) {
+        "GET" => Option.Some(.Get), "HEAD" => Option.Some(.Head), "POST" => Option.Some(.Post),
+        "PUT" => Option.Some(.Put), "PATCH" => Option.Some(.Patch), "DELETE" => Option.Some(.Delete),
+        "OPTIONS" => Option.Some(.Options), _ => Option<bloodprobe.core.HttpMethod>.None,
+    }
+}
+
+priv fn default_network_settings(config: ServerConfig) -> bloodprobe.persistence.NetworkSettings {
+    bloodprobe.persistence.NetworkSettings {
+        local_api_access_enabled: config.allow_private_targets,
+        authorized_origins: config.allowed_target_origins.clone(),
+    }
+}
+
+priv fn network_settings_view(config: ServerConfig, settings: bloodprobe.persistence.NetworkSettings) -> NetworkSettingsView {
+    NetworkSettingsView {
+        settings: settings.clone(),
+        local_access_permitted: config.allow_private_targets,
+        external_access_permitted: config.allow_external_targets,
+        state_changes_permitted: config.allow_state_changes,
+    }
+}
+
+priv fn valid_settings(config: ServerConfig, settings: bloodprobe.persistence.NetworkSettings) -> bool {
+    if settings.request_timeout_ms < 100u64 || settings.request_timeout_ms > 60_000u64 || settings.max_response_bytes < 1024u64 || settings.max_response_bytes > 8_388_608u64 || settings.authorized_origins.len() > 100u64 { return false }
+    if settings.local_api_access_enabled && !config.allow_private_targets { return false }
+    if settings.external_api_access_enabled && !config.allow_external_targets { return false }
+    if settings.state_changing_requests_enabled && !config.allow_state_changes { return false }
+    let normalized: Vec<str> = []
+    for origin in settings.authorized_origins {
+        let Some(value) = normalize_origin(origin) else { return false }
+        if value != origin { return false }
+        for earlier in normalized { if earlier == value { return false } }
+        normalized.push(value)
+    }
+    true
+}
+
+priv fn target_rejection(config: ServerConfig, settings: bloodprobe.persistence.NetworkSettings, method: bloodprobe.core.HttpMethod, url: str) -> Option<str> {
+    let parsed = try { http.parse_url(url)? } catch { http.BadUrl { .. } => return Option.Some("target URL is invalid") }
+    if parsed.scheme is http.Scheme.Http {
+        if !settings.local_api_access_enabled { return Option.Some("local API access is disabled in network settings") }
+        if !config.allow_private_targets { return Option.Some("local target access is disabled by server policy") }
+        if !is_ipv4_literal(parsed.host) || !http.is_private(parsed.host) { return Option.Some("local target must use a private IPv4 address") }
+    } else {
+        if !settings.external_api_access_enabled { return Option.Some("external API access is disabled in network settings") }
+        if !config.allow_external_targets { return Option.Some("external API access is disabled by server policy") }
+        if http.is_private(parsed.host) { return Option.Some("external target address is private or reserved") }
+        if method != bloodprobe.core.HttpMethod.Get && method != bloodprobe.core.HttpMethod.Head {
+            return Option.Some("external targets support GET and HEAD only")
+        }
+    }
+    if !listed(settings.authorized_origins, http.origin(parsed)) { return Option.Some("target origin is not authorized by network settings") }
+    Option<str>.None
+}
+
+priv fn target_allowed(config: ServerConfig, settings: bloodprobe.persistence.NetworkSettings, method: bloodprobe.core.HttpMethod, url: str) -> bool {
+    target_rejection(config, settings, method, url) is Option.None
+}
+
+priv fn redaction(config: ServerConfig) -> bloodprobe.snapshot.RedactionConfig {
+    bloodprobe.snapshot.RedactionConfig {
+        sensitive_query_parameters: config.sensitive_query_parameters.clone(),
+        sensitive_json_fields: config.sensitive_json_fields.clone(),
+        sensitive_header_names: config.sensitive_headers.clone(),
+    }
+}
+
+priv layer BloodProbeApi(move config: ServerConfig): http.App needs { sql.Db, std.sys.Clock, http.Client, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let cap = http.RoutePolicy { max_body: Option.Some(config.max_request_bytes) }
+        b.add(http.Method.Get, "/api/v1/health", 0u32, cap)?
+        b.add(http.Method.Get, "/api/v1/projects", 1u32, cap)?
+        b.add(http.Method.Post, "/api/v1/projects", 2u32, cap)?
+        b.add(http.Method.Get, "/api/v1/projects/{id}", 3u32, cap)?
+        b.add(http.Method.Get, "/api/v1/projects/{id}/snapshots", 4u32, cap)?
+        b.add(http.Method.Post, "/api/v1/projects/{id}/snapshots", 5u32, cap)?
+        b.add(http.Method.Get, "/api/v1/snapshots/{id}", 6u32, cap)?
+        b.add(http.Method.Post, "/api/v1/projects/{id}/comparisons", 7u32, cap)?
+        b.add(http.Method.Get, "/api/v1/projects/{id}/history", 8u32, cap)?
+        b.add(http.Method.Get, "/api/v1/reports/{id}", 9u32, cap)?
+        b.add(http.Method.Get, "/api/v1/settings/network", 12u32, cap)?
+        b.add(http.Method.Put, "/api/v1/settings/network", 13u32, cap)?
+        b.add(http.Method.Get, "/", 10u32, cap)?
+        b.add(http.Method.Get, "/*path", 11u32, cap)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let host = req.header("host") ?? ""
+        if !listed(config.allowed_hosts, host) { return json_error(400u16, "unexpected Host") }
+        match req.header("origin") {
+            .Some(origin) => if !listed(config.allowed_origins, origin) { return json_error(403u16, "unexpected Origin") },
+            .None => (),
+        }
+        if req.route_id() == 10u32 || req.route_id() == 11u32 {
+            let path = try { std.text.from_utf8_slice(req.path())? } catch { std.Malformed { .. } => return json_error(400u16, "invalid asset path") }
+            if path == "/api" || path.starts_with("/api/") { return json_error(404u16, "not found") }
+            return match config.static_root {
+                .Some(root) => http.serve_file(std.path.OsPath.from_str(root), path, req, http.FileOptions { symlinks: .Forbid, cache_control: Option.Some("no-cache"), max_buffered_bytes: 16_777_216u64 }),
+                .None => json_error(404u16, "dashboard assets are not configured"),
+            }
+        }
+        if req.route_id() == 0u32 {
+            return http.Response.json(200u16, Health { status: "ok", api_version: API_VERSION })
+        }
+        if req.bearer() != Option.Some(config.access_token.clone()) { return json_error(401u16, "valid bearer token required") }
+        if req.body_bytes().len() > config.max_request_bytes { return json_error(413u16, "request body exceeds configured limit") }
+
+        if req.route_id() == 1u32 {
+            let result = try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.list_projects()? } catch { error => return database_error(error, "database operation failed") }
+            return http.Response.json(200u16, result)
+        }
+        if req.route_id() == 12u32 {
+            let settings = try {
+                bloodprobe.persistence.initialize(0)?
+                bloodprobe.persistence.get_network_settings(default_network_settings(config))?
+            } catch { error => return database_error(error, "network settings could not be loaded") }
+            return http.Response.json(200u16, network_settings_view(config, settings))
+        }
+        if req.route_id() == 13u32 {
+            let settings: bloodprobe.persistence.NetworkSettings = try { req.json<bloodprobe.persistence.NetworkSettings>()? } catch { http.Answered { answer } => return answer }
+            if settings.external_api_access_enabled && !config.allow_external_targets { return json_error(403u16, "external access is disabled by server policy") }
+            if settings.local_api_access_enabled && !config.allow_private_targets { return json_error(403u16, "local target access is disabled by server policy") }
+            if settings.state_changing_requests_enabled && !config.allow_state_changes { return json_error(403u16, "state-changing requests are disabled by server policy") }
+            if !valid_settings(config, settings) { return json_error(422u16, "invalid network settings or authorized origins") }
+            try {
+                bloodprobe.persistence.initialize(0)?
+                bloodprobe.persistence.save_network_settings(settings)?
+            } catch { error => return database_error(error, "network settings could not be saved") }
+            return http.Response.json(200u16, network_settings_view(config, settings))
+        }
+        if req.route_id() == 2u32 {
+            let input: ProjectInput = try { req.json<ProjectInput>()? } catch { http.Answered { answer } => return answer }
+            if input.id.trim().is_empty() || input.name.trim().is_empty() { return json_error(422u16, "project id and name are required") }
+            let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+            let project = bloodprobe.persistence.Project { id: input.id, name: input.name, created_at_ms: now }
+            try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.create_project(project)? } catch { bloodprobe.persistence.DatabaseError.DuplicateRecord => return json_error(409u16, "project already exists"), error => return database_error(error, "project could not be stored") }
+            return http.Response.json(201u16, project)
+        }
+        let first = req.param(0u64) ?? ""
+        let second = req.param(1u64) ?? ""
+        if req.route_id() == 3u32 {
+            let result = try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.get_project(first)? } catch { error => return database_error(error, "database operation failed") }
+            return match result { .Some(project) => http.Response.json(200u16, project), .None => json_error(404u16, "project not found") }
+        }
+        if req.route_id() == 4u32 {
+            let page_args = match page_args(req, config) { .Some(value) => value, .None => return json_error(400u16, "invalid limit or offset") }
+            let items = try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.list_snapshots(first, page_args.limit, page_args.offset)? } catch { bloodprobe.persistence.DatabaseError.RecordNotFound => return json_error(404u16, "project not found"), error => return database_error(error, "snapshot query failed") }
+            return http.Response.json(200u16, SnapshotPage { items, limit: page_args.limit, offset: page_args.offset })
+        }
+        if req.route_id() == 5u32 {
+            let input: CaptureInput = try { req.json<CaptureInput>()? } catch { http.Answered { answer } => return answer }
+            if input.id.is_empty() || (input.role != "baseline" && input.role != "candidate") { return json_error(422u16, "snapshot id and baseline or candidate role are required") }
+            let verb = match method(input.method) { .Some(m) => m, .None => return json_error(422u16, "unsupported request method") }
+            let modifies = match verb { .Post | .Put | .Patch | .Delete => true, _ => false }
+            let settings = try {
+                bloodprobe.persistence.initialize(0)?
+                bloodprobe.persistence.get_network_settings(default_network_settings(config))?
+            } catch { error => return database_error(error, "network settings could not be loaded") }
+            if modifies && (!config.allow_state_changes || !settings.state_changing_requests_enabled || !input.allow_modify) { return json_error(403u16, "state-changing target method requires server, settings, and request opt-in") }
+            match target_rejection(config, settings, verb, input.url) {
+                .Some(reason) => return json_error(403u16, reason),
+                .None => {},
+            }
+            let request = bloodprobe.core.TestRequest { method: verb, url: input.url, headers: input.headers, body: input.body }
+            let execution_config = bloodprobe.execution.HttpExecutionConfig {
+                total_timeout_ms: settings.request_timeout_ms,
+                headers_timeout_ms: settings.request_timeout_ms,
+                connect_timeout_ms: settings.request_timeout_ms,
+                idle_timeout_ms: settings.request_timeout_ms,
+                max_response_bytes: settings.max_response_bytes,
+            }
+            let executed = bloodprobe.execution.execute(request, execution_config)
+            let snapshot = try { bloodprobe.snapshot.Snapshot.create(input.id, std.sys.Clock.wall().ns.to_u64() / 1_000_000, executed, redaction(config))? } catch { error => return snapshot_error(error) }
+            let baseline = input.role == "baseline"
+            try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.save_snapshot(first, snapshot, baseline, redaction(config))? } catch { bloodprobe.persistence.DatabaseError.DuplicateRecord => return json_error(409u16, "snapshot id already exists"), error => return database_error(error, "snapshot could not be stored") }
+            return http.Response.json(201u16, snapshot)
+        }
+        if req.route_id() == 6u32 {
+            let found = try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.get_snapshot(first, redaction(config))? } catch { error => return database_error(error, "snapshot query failed") }
+            return match found { .Some(value) => http.Response.json(200u16, value), .None => json_error(404u16, "snapshot not found") }
+        }
+        if req.route_id() == 7u32 {
+            let input: CompareInput = try { req.json<CompareInput>()? } catch { http.Answered { answer } => return answer }
+            if input.run_id.is_empty() || input.baseline_id.is_empty() || input.candidate_id.is_empty() { return json_error(422u16, "run_id, baseline_id, and candidate_id are required") }
+            let report = try {
+                {
+                    bloodprobe.persistence.initialize(0)?
+                    let baseline = bloodprobe.persistence.get_snapshot(input.baseline_id, redaction(config))?
+                    let candidate = bloodprobe.persistence.get_snapshot(input.candidate_id, redaction(config))?
+                    let left = match baseline { .Some(value) => value, .None => return json_error(404u16, "baseline snapshot not found") }
+                    let right = match candidate { .Some(value) => value, .None => return json_error(404u16, "candidate snapshot not found") }
+                    if left.project_id != first || right.project_id != first { return json_error(422u16, "snapshots do not belong to this project") }
+                    let policy = match input.policy { .Some(value) => value, .None => bloodprobe.regression.RegressionPolicy.default() }
+                    let report = bloodprobe.regression.evaluate(left.snapshot, right.snapshot, policy, input.assertions, input.compare_options, redaction(config))
+                    bloodprobe.persistence.record_analysis(first, input.run_id, std.sys.Clock.wall().ns.to_u64() / 1_000_000, input.baseline_id, input.candidate_id, report)?
+                    report
+                }
+            } catch { bloodprobe.persistence.DatabaseError.DuplicateRecord => return json_error(409u16, "comparison run id already exists"), error => return database_error(error, "comparison could not be completed") }
+            return http.Response.json(200u16, report)
+        }
+        if req.route_id() == 8u32 {
+            let page_args = match page_args(req, config) { .Some(value) => value, .None => return json_error(400u16, "invalid limit or offset") }
+            let page = try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.history(first, page_args.limit, page_args.offset)? } catch { error => return database_error(error, "history query failed") }
+            return http.Response.json(200u16, page)
+        }
+        if req.route_id() == 9u32 {
+            let report = try { bloodprobe.persistence.initialize(0)?; bloodprobe.persistence.get_report(first)? } catch { error => return database_error(error, "report query failed") }
+            return match report { .Some(value) => http.Response.json(200u16, value), .None => json_error(404u16, "report not found") }
+        }
+        let _ = second
+        json_error(404u16, "not found")
+    }
+}
+
+pub fn run_server(move config: ServerConfig) needs { sql.Db, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
+    let port = config.port
+    let bind_addr = if config.bind_any { http.ANY_ADDR } else { http.LOOPBACK }
+    let listener = http.listen_on(bind_addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    provide { BloodProbeApi(move config) } {
+        http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 5_000 }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+    }
+}

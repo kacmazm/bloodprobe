@@ -1,0 +1,283 @@
+namespace bloodprobe.snapshot
+
+pub const SNAPSHOT_FORMAT_VERSION: u16 = 1
+pub const SNAPSHOT_DEFAULT_MAX_BYTES: u64 = 16_777_216
+pub const SNAPSHOT_REDACTED: str = "[REDACTED]"
+
+@derive(Eq, Show, std.Json)
+pub struct Snapshot {
+    pub format_version: u16
+    pub id: str
+    pub request: bloodprobe.core.TestRequest
+    pub outcome: bloodprobe.core.ExecutionOutcome
+    pub duration_ms: u64
+    pub captured_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct RedactionConfig {
+    pub sensitive_query_parameters: Vec<str> = []
+    pub sensitive_json_fields: Vec<str> = []
+    pub sensitive_header_names: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnapshotLimits {
+    pub max_bytes: u64 = SNAPSHOT_DEFAULT_MAX_BYTES
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotError {
+    InvalidIdentifier,
+    InvalidData,
+    InvalidJson,
+    InvalidUtf8,
+    InvalidSensitiveJson,
+    UnsupportedVersion { found: u16 },
+    TooLarge { max_bytes: u64, actual_bytes: u64 },
+    BaselineExists,
+}
+
+pub fn RedactionConfig.default() -> RedactionConfig {
+    RedactionConfig { sensitive_query_parameters: [], sensitive_json_fields: [], sensitive_header_names: [] }
+}
+
+priv fn is_sensitive_header(name: str, configured: Vec<str>) -> bool {
+    let lower_name = std.text.lower(name)
+    for i in 0..configured.len() {
+        if std.text.eq_ignore_ascii_case(name, configured[i]) { return true }
+    }
+    lower_name == "authorization" || lower_name == "proxy-authorization" ||
+    lower_name == "cookie" || lower_name == "set-cookie" ||
+    lower_name == "api-key" || lower_name == "x-api-key" || lower_name == "apikey" ||
+    lower_name == "x-goog-api-key" || lower_name == "x-auth-token" || lower_name == "x-api-token"
+}
+
+priv fn redact_headers(headers: Vec<bloodprobe.core.Header>, config: RedactionConfig) -> Vec<bloodprobe.core.Header> {
+    let out: Vec<bloodprobe.core.Header> = []
+    for i in 0..headers.len() {
+        let h = headers[i]
+        let value = if is_sensitive_header(h.name, config.sensitive_header_names) { SNAPSHOT_REDACTED } else { h.value.clone() }
+        out.push(bloodprobe.core.Header { name: h.name.clone(), value })
+    }
+    out
+}
+
+priv fn contains_sensitive_name(name: str, names: Vec<str>) -> bool {
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(name, names[i]) { return true }
+    }
+    false
+}
+
+priv fn redact_url(url: str, names: Vec<str>) -> str fails { SnapshotError } {
+    if names.len() == 0 { return url.clone() }
+    let query_at = try { url.find("?")? } catch { std.NotFound => return url.clone() }
+    let fragment_at = try { url.find("#")? } catch { std.NotFound => url.len }
+    if fragment_at < query_at { return url.clone() }
+    let query_start = query_at + 1
+    let query = url[query_start..fragment_at]
+    let out: str = "${url[0..query_start]}"
+    loop (at: u64 = 0) {
+        if at >= query.len { break }
+        let end = try { query.find_from("&", at)? } catch { std.NotFound => query.len }
+        let segment = query[at..end]
+        let equal_at = try { segment.find("=")? } catch { std.NotFound => segment.len }
+        let raw_key = segment[0..equal_at]
+        let decoded: str = ""
+        let key = try {
+            std.url.decode_component(raw_key, mut decoded)?
+            decoded
+        } catch { std.Malformed { .. } => fail SnapshotError.InvalidData }
+        if contains_sensitive_name(key, names) {
+            out.push(raw_key)
+            out.push("=${SNAPSHOT_REDACTED}")
+        } else {
+            out.push(segment)
+        }
+        if end < query.len { out.push("&") }
+        continue(end + 1)
+    }
+    if fragment_at < url.len { out.push(url[fragment_at..]) }
+    out
+}
+
+priv fn write_redacted_json(mut writer: std.json.Writer, cursor: std.json.Cursor, names: Vec<str>) fails { std.json.Bad, std.Malformed } {
+    match cursor.kind()? {
+        .Object => {
+            writer.begin_object()
+            let iter = cursor
+            loop {
+                match iter.next_field()? {
+                    .None => break,
+                    .Some(field) => {
+                        let key = std.json.key_str(field.key_raw)?
+                        writer.key(key)
+                        if contains_sensitive_name(key, names) {
+                            writer.str(SNAPSHOT_REDACTED)
+                        } else {
+                            write_redacted_json(mut writer, field.value, names)?
+                        }
+                    },
+                }
+            }
+            writer.end_object()
+        },
+        .Array => {
+            writer.begin_array()
+            let iter = cursor
+            loop {
+                match iter.next_elem()? {
+                    .None => break,
+                    .Some(value) => write_redacted_json(mut writer, value, names)?,
+                }
+            }
+            writer.end_array()
+        },
+        _ => {
+            let raw = cursor.raw()?
+            writer.raw(std.text.from_utf8_slice(raw)?)?
+        },
+    }
+}
+
+priv fn redact_json_body(body: str, names: Vec<str>) -> str fails { SnapshotError } {
+    if names.len() == 0 { return body.clone() }
+    let trimmed = body.trim()
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") { return body.clone() }
+    let cursor = std.json.Cursor.new(body)
+    let writer = std.json.Writer.new()
+    try {
+        write_redacted_json(mut writer, cursor, names)?
+    } catch {
+        std.json.Bad { .. } => fail SnapshotError.InvalidSensitiveJson,
+        std.Malformed { .. } => fail SnapshotError.InvalidSensitiveJson,
+    }
+    writer.finish()
+}
+
+priv fn redact_request(request: bloodprobe.core.TestRequest, config: RedactionConfig) -> bloodprobe.core.TestRequest fails { SnapshotError } {
+    let body = match request.body {
+        .None => Option<str>.None,
+        .Some(value) => Option.Some(redact_json_body(value, config.sensitive_json_fields)?),
+    }
+    bloodprobe.core.TestRequest {
+        method: request.method,
+        url: redact_url(request.url, config.sensitive_query_parameters)?,
+        headers: redact_headers(request.headers, config),
+        body,
+    }
+}
+
+priv fn redact_outcome(outcome: bloodprobe.core.ExecutionOutcome, config: RedactionConfig) -> bloodprobe.core.ExecutionOutcome fails { SnapshotError } {
+    match outcome {
+        .Failed(error) => .Failed(error),
+        .Response(response) => .Response(bloodprobe.core.HttpResponse {
+            status_code: response.status_code,
+            headers: redact_headers(response.headers, config),
+            body: redact_json_body(response.body, config.sensitive_json_fields)?,
+        }),
+    }
+}
+
+pub fn Snapshot.redacted(move snapshot: Snapshot, redaction: RedactionConfig, limits: SnapshotLimits) -> Snapshot fails { SnapshotError } {
+    let safe = Snapshot {
+        format_version: snapshot.format_version,
+        id: snapshot.id.clone(),
+        request: redact_request(snapshot.request, redaction)?,
+        outcome: redact_outcome(snapshot.outcome, redaction)?,
+        duration_ms: snapshot.duration_ms,
+        captured_at_ms: snapshot.captured_at_ms,
+    }
+    Snapshot.validate(safe, limits)?
+    safe
+}
+
+pub fn Snapshot.create(
+    id: str,
+    captured_at_ms: u64,
+    result: bloodprobe.core.ExecutionResult,
+    redaction: RedactionConfig,
+) -> Snapshot fails { SnapshotError } {
+    if id.is_empty() { fail SnapshotError.InvalidIdentifier }
+    let snapshot = Snapshot {
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        id: id.clone(),
+        request: redact_request(result.request, redaction)?,
+        outcome: redact_outcome(result.outcome, redaction)?,
+        duration_ms: result.duration_ms,
+        captured_at_ms,
+    }
+    Snapshot.validate(snapshot, SnapshotLimits {})?
+    snapshot
+}
+
+pub fn Snapshot.validate(snapshot: Snapshot, limits: SnapshotLimits) fails { SnapshotError } {
+    if snapshot.format_version != SNAPSHOT_FORMAT_VERSION {
+        fail SnapshotError.UnsupportedVersion { found: snapshot.format_version }
+    }
+    if snapshot.id.is_empty() || snapshot.request.url.is_empty() { fail SnapshotError.InvalidData }
+    validate_headers(snapshot.request.headers)?
+    match snapshot.outcome {
+        .Response(response) => {
+            if response.status_code < 100 || response.status_code > 999 { fail SnapshotError.InvalidData }
+            validate_headers(response.headers)?
+        },
+        .Failed(_) => (),
+    }
+    let encoded = std.json.encode(snapshot)
+    if encoded.len > limits.max_bytes {
+        fail SnapshotError.TooLarge { max_bytes: limits.max_bytes, actual_bytes: encoded.len }
+    }
+}
+
+priv fn validate_headers(headers: Vec<bloodprobe.core.Header>) fails { SnapshotError } {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        try {
+            http.validate_header_name(h.name)?
+            let bytes: [u8] = h.value
+            http.validate_header_value(h.name, bytes)?
+        } catch {
+            http.InvalidHeader.EmptyName => fail SnapshotError.InvalidData,
+            http.InvalidHeader.BadNameByte { .. } => fail SnapshotError.InvalidData,
+            http.InvalidHeader.BadValueByte { .. } => fail SnapshotError.InvalidData,
+            http.InvalidHeader.EmptyBearerToken => fail SnapshotError.InvalidData,
+        }
+    }
+}
+
+pub fn Snapshot.serialize(snapshot: Snapshot, redaction: RedactionConfig, limits: SnapshotLimits) -> str fails { SnapshotError } {
+    let safe = Snapshot {
+        format_version: snapshot.format_version,
+        id: snapshot.id.clone(),
+        request: redact_request(snapshot.request, redaction)?,
+        outcome: redact_outcome(snapshot.outcome, redaction)?,
+        duration_ms: snapshot.duration_ms,
+        captured_at_ms: snapshot.captured_at_ms,
+    }
+    Snapshot.validate(safe, limits)?
+    let encoded = std.json.encode(safe)
+    if encoded.len > limits.max_bytes {
+        fail SnapshotError.TooLarge { max_bytes: limits.max_bytes, actual_bytes: encoded.len }
+    }
+    encoded
+}
+
+pub fn Snapshot.deserialize(text: str, redaction: RedactionConfig, limits: SnapshotLimits) -> Snapshot fails { SnapshotError } {
+    if text.len > limits.max_bytes { fail SnapshotError.TooLarge { max_bytes: limits.max_bytes, actual_bytes: text.len } }
+    let snapshot: Snapshot = try { std.json.decode<Snapshot>(text)? } catch { std.json.Bad { .. } => fail SnapshotError.InvalidJson }
+    if snapshot.format_version != SNAPSHOT_FORMAT_VERSION {
+        fail SnapshotError.UnsupportedVersion { found: snapshot.format_version }
+    }
+    let safe = Snapshot {
+        format_version: snapshot.format_version,
+        id: snapshot.id.clone(),
+        request: redact_request(snapshot.request, redaction)?,
+        outcome: redact_outcome(snapshot.outcome, redaction)?,
+        duration_ms: snapshot.duration_ms,
+        captured_at_ms: snapshot.captured_at_ms,
+    }
+    Snapshot.validate(safe, limits)?
+    safe
+}

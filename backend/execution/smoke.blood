@@ -1,0 +1,19 @@
+namespace bloodprobe.execution
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let result = execute(bloodprobe.core.TestRequest {
+            method: .Get,
+            url: "http://127.0.0.1:18088/fixtures/ok",
+            headers: [],
+            body: .None,
+        }, HttpExecutionConfig.default())
+        match result.outcome {
+            .Response(response) => {
+                assert response.status_code == 200
+                std.sys.Stdio.write_out("BloodProbe HTTP smoke passed (${result.duration_ms} ms)\n")?
+            },
+            .Failed(_) => assert false,
+        }
+    }
+}

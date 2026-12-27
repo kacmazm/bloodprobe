@@ -1,0 +1,279 @@
+namespace bloodprobe.persistence
+
+priv fn snapshot(id: str, body: str, status: u16, duration: u64) -> bloodprobe.snapshot.Snapshot fails { bloodprobe.snapshot.SnapshotError } {
+    bloodprobe.snapshot.Snapshot.create(id, 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test/resource", headers: [], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: status, headers: [], body: body.clone() }),
+        duration_ms: duration,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+}
+
+priv fn report_for(baseline: view bloodprobe.snapshot.Snapshot, candidate: view bloodprobe.snapshot.Snapshot, rules: Vec<bloodprobe.regression.AssertionRule>) -> bloodprobe.regression.RegressionReport {
+    bloodprobe.regression.evaluate(
+        baseline, candidate, bloodprobe.regression.RegressionPolicy.default(), rules,
+        bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default(),
+    )
+}
+
+priv fn create_project_default() needs { sql.Db } fails { DatabaseError } {
+    create_project(Project { id: "project-1", name: "test project", created_at_ms: 100 })?
+}
+
+test "database initialization is idempotent and records both migrations" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(10)?
+        initialize(11)?
+        assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 2
+        assert sql.scalar<i64>("SELECT max(version) FROM schema_migrations", [])? == SCHEMA_VERSION
+    }
+}
+
+test "network settings seed defaults and persist complete atomic updates" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        let defaults = NetworkSettings { authorized_origins: ["http://127.0.0.1:18088"] }
+        assert get_network_settings(defaults)? == defaults
+        let updated = NetworkSettings {
+            local_api_access_enabled: true,
+            external_api_access_enabled: true,
+            state_changing_requests_enabled: false,
+            authorized_origins: ["http://127.0.0.1:18088", "https://dummyjson.com"],
+            request_timeout_ms: 20_000,
+            max_response_bytes: 4_194_304,
+        }
+        save_network_settings(updated)?
+        assert get_network_settings(NetworkSettings {})? == updated
+        assert sql.scalar<i64>("SELECT count(*) FROM network_settings", [])? == 1
+    }
+}
+
+test "projects can be created and retrieved" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        create_project_default()?
+        let found = get_project("project-1")?
+        assert found == Option.Some(Project { id: "project-1", name: "test project", created_at_ms: 100 })
+        assert get_project("missing")?.is_none()
+    }
+}
+
+test "duplicate project identifiers and names are rejected" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        create_project_default()?
+        let duplicate_id = try { create_project_default()?; false } catch {
+            DatabaseError.DuplicateRecord => true,
+            DatabaseError.MissingDatabase | DatabaseError.InvalidPath | DatabaseError.RecordNotFound |
+            DatabaseError.CorruptRecord | DatabaseError.InvalidSnapshot | DatabaseError.ConstraintViolation |
+            DatabaseError.UnsupportedSchemaVersion { .. } | DatabaseError.TransactionFailure |
+            DatabaseError.SqlSyntax { .. } | DatabaseError.SqlFailure => false,
+        }
+        let duplicate_name = try { create_project(Project { id: "project-2", name: "test project", created_at_ms: 101 })?; false } catch {
+            DatabaseError.DuplicateRecord => true,
+            DatabaseError.MissingDatabase | DatabaseError.InvalidPath | DatabaseError.RecordNotFound |
+            DatabaseError.CorruptRecord | DatabaseError.InvalidSnapshot | DatabaseError.ConstraintViolation |
+            DatabaseError.UnsupportedSchemaVersion { .. } | DatabaseError.TransactionFailure |
+            DatabaseError.SqlSyntax { .. } | DatabaseError.SqlFailure => false,
+        }
+        assert duplicate_id && duplicate_name
+    }
+}
+
+test "snapshot persistence round-trips redacted data and prevents baseline overwrite" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        create_project_default()?
+        let source = bloodprobe.snapshot.Snapshot.create("base-1", 100, bloodprobe.core.ExecutionResult {
+            request: bloodprobe.core.TestRequest { method: .Post, url: "http://example.test?token=secret", headers: [bloodprobe.core.Header { name: "Authorization", value: "Bearer secret" }], body: .Some("{\"password\":\"secret\"}") },
+            outcome: .Response(bloodprobe.core.HttpResponse { status_code: 200, headers: [], body: "{\"password\":\"secret\"}" }), duration_ms: 2,
+        }, bloodprobe.snapshot.RedactionConfig.default())?
+        let redaction = bloodprobe.snapshot.RedactionConfig { sensitive_query_parameters: ["token"], sensitive_json_fields: ["password"] }
+        save_snapshot("project-1", source, true, redaction)?
+        let stored = get_snapshot("base-1", redaction)?.unwrap_or(StoredSnapshot { id: "", project_id: "", is_baseline: false, snapshot: source.clone() })
+        assert stored.is_baseline
+        assert stored.snapshot.request.url.contains("[REDACTED]")
+        assert !std.text.show(stored.snapshot).contains("secret")
+        let overwrite = try { save_snapshot("project-1", source, true, redaction)?; false } catch {
+            DatabaseError.DuplicateRecord => true,
+            DatabaseError.MissingDatabase | DatabaseError.InvalidPath | DatabaseError.RecordNotFound |
+            DatabaseError.CorruptRecord | DatabaseError.InvalidSnapshot | DatabaseError.ConstraintViolation |
+            DatabaseError.UnsupportedSchemaVersion { .. } | DatabaseError.TransactionFailure |
+            DatabaseError.SqlSyntax { .. } | DatabaseError.SqlFailure => false,
+        }
+        assert overwrite
+    }
+}
+
+test "comparison report and assertion results persist together" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        create_project_default()?
+        let baseline = snapshot("base", "{\"ok\":true}", 200, 2)?
+        let candidate = snapshot("cand", "{\"ok\":true}", 200, 3)?
+        save_snapshot("project-1", baseline, true, bloodprobe.snapshot.RedactionConfig.default())?
+        save_snapshot("project-1", candidate, false, bloodprobe.snapshot.RedactionConfig.default())?
+        let report = report_for(baseline, candidate, [bloodprobe.regression.AssertionRule.ExpectedStatus { status: 200 }, bloodprobe.regression.AssertionRule.JsonPathExists { path: "/ok" }])
+        record_analysis("project-1", "run-1", 200, "base", "cand", report)?
+        assert get_report("run-1")? == Option.Some(report)
+        let assertions = get_assertions("run-1")?
+        assert assertions.len() == 2
+        assert assertions[0].verdict == .Pass
+        assert assertions[1].verdict == .Pass
+    }
+}
+
+test "user values are parameterized and cannot alter SQL structure" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        let malicious = "safe'); DROP TABLE projects;--"
+        create_project(Project { id: "parameterized-id", name: malicious, created_at_ms: 1 })?
+        assert get_project("parameterized-id")?.is_some()
+        assert sql.scalar<i64>("SELECT count(*) FROM projects", [])? == 1
+    }
+}
+
+test "related writes roll back together when report insert fails" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        create_project_default()?
+        let baseline = snapshot("base", "ok", 200, 1)?
+        let candidate = snapshot("candidate", "ok", 200, 1)?
+        save_snapshot("project-1", baseline, true, bloodprobe.snapshot.RedactionConfig.default())?
+        save_snapshot("project-1", candidate, false, bloodprobe.snapshot.RedactionConfig.default())?
+        sql.exec_script("CREATE TRIGGER reject_report BEFORE INSERT ON regression_reports BEGIN SELECT RAISE(ABORT,'test rollback'); END")?
+        let report = report_for(baseline, candidate, [])
+        let rolled_back = try { record_analysis("project-1", "rollback-run", 3, "base", "candidate", report)?; false } catch {
+            DatabaseError.ConstraintViolation => true,
+            DatabaseError.DuplicateRecord | DatabaseError.RecordNotFound | DatabaseError.CorruptRecord |
+            DatabaseError.InvalidSnapshot | DatabaseError.UnsupportedSchemaVersion { .. } |
+            DatabaseError.TransactionFailure | DatabaseError.SqlSyntax { .. } |
+            DatabaseError.MissingDatabase | DatabaseError.InvalidPath | DatabaseError.SqlFailure => false,
+        }
+        assert rolled_back
+        assert sql.scalar<i64>("SELECT count(*) FROM comparison_runs WHERE id = ?", [sql.text("rollback-run")])? == 0
+    }
+}
+
+test "foreign key and integrity constraints reject unknown project references" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        create_project_default()?
+        let orphan = snapshot("orphan", "ok", 200, 1)?
+        let rejected = try { save_snapshot("missing-project", orphan, false, bloodprobe.snapshot.RedactionConfig.default())?; false } catch {
+            DatabaseError.ConstraintViolation => true,
+            DatabaseError.DuplicateRecord | DatabaseError.RecordNotFound | DatabaseError.CorruptRecord |
+            DatabaseError.InvalidSnapshot | DatabaseError.UnsupportedSchemaVersion { .. } |
+            DatabaseError.TransactionFailure | DatabaseError.SqlSyntax { .. } |
+            DatabaseError.MissingDatabase | DatabaseError.InvalidPath | DatabaseError.SqlFailure => false,
+        }
+        assert rejected
+        assert get_snapshot("orphan", bloodprobe.snapshot.RedactionConfig.default())?.is_none()
+    }
+}
+
+test "history pagination has stable timestamp and identifier ordering" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        create_project_default()?
+        let base = snapshot("base", "ok", 200, 1)?
+        let one = snapshot("one", "ok", 200, 1)?
+        let two = snapshot("two", "ok", 200, 1)?
+        save_snapshot("project-1", base, true, bloodprobe.snapshot.RedactionConfig.default())?
+        save_snapshot("project-1", one, false, bloodprobe.snapshot.RedactionConfig.default())?
+        save_snapshot("project-1", two, false, bloodprobe.snapshot.RedactionConfig.default())?
+        record_analysis("project-1", "run-a", 200, "base", "one", report_for(base, one, []))?
+        record_analysis("project-1", "run-b", 200, "base", "two", report_for(base, two, []))?
+        let first = history("project-1", 1, 0)?
+        let second = history("project-1", 1, 1)?
+        assert first.items[0].run_id == "run-b"
+        assert second.items[0].run_id == "run-a"
+        assert try { history("project-1", 501, 0)?; false } catch {
+            DatabaseError.InvalidPath => true,
+            DatabaseError.MissingDatabase | DatabaseError.DuplicateRecord | DatabaseError.RecordNotFound |
+            DatabaseError.CorruptRecord | DatabaseError.InvalidSnapshot | DatabaseError.ConstraintViolation |
+            DatabaseError.UnsupportedSchemaVersion { .. } | DatabaseError.TransactionFailure |
+            DatabaseError.SqlSyntax { .. } | DatabaseError.SqlFailure => false,
+        }
+    }
+}
+
+test "unknown newer schema version is rejected" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        initialize(1)?
+        let _ = sql.exec("INSERT INTO schema_migrations(version,name,checksum) VALUES(?,?,?)", [sql.int(99), sql.text("future"), sql.text("0000000000000000000000000000000000000000000000000000000000000000")])?
+        let rejected = try { initialize(2)?; false } catch {
+            DatabaseError.UnsupportedSchemaVersion { found: 99 } => true,
+            DatabaseError.DuplicateRecord | DatabaseError.RecordNotFound | DatabaseError.CorruptRecord |
+            DatabaseError.InvalidSnapshot | DatabaseError.UnsupportedSchemaVersion { .. } |
+            DatabaseError.TransactionFailure | DatabaseError.SqlSyntax { .. } |
+            DatabaseError.MissingDatabase | DatabaseError.InvalidPath | DatabaseError.ConstraintViolation |
+            DatabaseError.SqlFailure => false,
+        }
+        assert rejected
+    }
+}
+
+test "file database persists records after closing and reopening" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f06-reopen")?
+        let path = "${temp.path()}/history.db"
+        defer std.test.TempDir.close_quiet(move temp)
+        {
+            provide { std.sys.Clock.Live, sql.sqlite.Open(path, .{}) } {
+                initialize(1)?
+                create_project_default()?
+            }
+        }
+        {
+            provide { std.sys.Clock.Live, sql.sqlite.Open(path, .{}) } {
+                initialize(2)?
+                assert get_project("project-1")?.is_some()
+            }
+        }
+    }
+}
+
+test "real HTTP to SQLite pipeline persists passing and failing verdicts across reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f06-pipeline")?
+        let path = "${temp.path()}/results.db"
+        defer std.test.TempDir.close_quiet(move temp)
+        let baseline_result = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            bloodprobe.execution.execute(bloodprobe.core.TestRequest { method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None }, bloodprobe.execution.HttpExecutionConfig.default())
+        }
+        let pass_result = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            bloodprobe.execution.execute(bloodprobe.core.TestRequest { method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None }, bloodprobe.execution.HttpExecutionConfig.default())
+        }
+        let fail_result = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            bloodprobe.execution.execute(bloodprobe.core.TestRequest { method: .Get, url: "http://127.0.0.1:18088/fixtures/not-found", headers: [], body: .None }, bloodprobe.execution.HttpExecutionConfig.default())
+        }
+        let baseline = bloodprobe.snapshot.Snapshot.create("baseline", 10, baseline_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let passing = bloodprobe.snapshot.Snapshot.create("passing", 11, pass_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let failing = bloodprobe.snapshot.Snapshot.create("failing", 12, fail_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let pass_report = report_for(baseline, passing, [bloodprobe.regression.AssertionRule.ExpectedStatus { status: 200 }])
+        let fail_report = report_for(baseline, failing, [bloodprobe.regression.AssertionRule.ExpectedStatus { status: 200 }])
+        {
+            provide { sql.sqlite.Open(path, .{}) } {
+                initialize(1)?
+                create_project_default()?
+                save_snapshot("project-1", baseline, true, bloodprobe.snapshot.RedactionConfig.default())?
+                save_snapshot("project-1", passing, false, bloodprobe.snapshot.RedactionConfig.default())?
+                save_snapshot("project-1", failing, false, bloodprobe.snapshot.RedactionConfig.default())?
+                record_analysis("project-1", "run-pass", 20, "baseline", "passing", pass_report)?
+                record_analysis("project-1", "run-fail", 21, "baseline", "failing", fail_report)?
+            }
+        }
+        {
+            provide { sql.sqlite.Open(path, .{}) } {
+                initialize(2)?
+                let saved_pass = get_report("run-pass")?
+                let saved_fail = get_report("run-fail")?
+                assert match saved_pass { .Some(report) => report.verdict == .Pass, .None => false }
+                assert match saved_fail { .Some(report) => report.verdict == .Fail, .None => false }
+                assert history("project-1", 10, 0)?.items.len() == 2
+                assert get_snapshot("baseline", bloodprobe.snapshot.RedactionConfig.default())?.is_some()
+                assert get_assertions("run-fail")?.len() == 1
+            }
+        }
+    }
+}

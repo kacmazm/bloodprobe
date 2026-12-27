@@ -1,0 +1,286 @@
+namespace bloodprobe.snapshot
+
+priv fn response_result(status: u16, move body: str, move headers: Vec<bloodprobe.core.Header>) -> bloodprobe.core.ExecutionResult {
+    bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest {
+            method: .Get,
+            url: "https://example.test/items?token=hidden&view=full",
+            headers: [bloodprobe.core.Header { name: "Authorization", value: "Bearer do-not-save" }],
+            body: .None,
+        },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: status, headers, body }),
+        duration_ms: 37,
+    }
+}
+
+test "successful execution creates a versioned snapshot" {
+    let snapshot = Snapshot.create("snapshot-1", 1_700_000_000_000, response_result(200, "ok", []), RedactionConfig.default())?
+    assert snapshot.format_version == SNAPSHOT_FORMAT_VERSION
+    assert snapshot.id == "snapshot-1"
+    assert snapshot.request.method == .Get
+    assert snapshot.request.url == "https://example.test/items?token=hidden&view=full"
+    assert snapshot.outcome == .Response(bloodprobe.core.HttpResponse { status_code: 200, headers: [], body: "ok" })
+    assert snapshot.duration_ms == 37
+    assert snapshot.captured_at_ms == 1_700_000_000_000
+}
+
+test "404 and 500 snapshots preserve response status and body" {
+    let not_found = Snapshot.create("not-found", 100, response_result(404, "missing", []), RedactionConfig.default())?
+    let server_error = Snapshot.create("server-error", 101, response_result(500, "broken", []), RedactionConfig.default())?
+    match not_found.outcome {
+        .Response(response) => { assert response.status_code == 404; assert response.body == "missing" },
+        .Failed(_) => assert false,
+    }
+    match server_error.outcome {
+        .Response(response) => { assert response.status_code == 500; assert response.body == "broken" },
+        .Failed(_) => assert false,
+    }
+}
+
+test "typed execution failure is retained in a snapshot" {
+    let result = bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "bad url", headers: [], body: .None },
+        outcome: .Failed(.InvalidUrl),
+        duration_ms: 2,
+    }
+    let snapshot = Snapshot.create("failed", 102, result, RedactionConfig.default())?
+    assert snapshot.outcome == .Failed(.InvalidUrl)
+    let restored = Snapshot.deserialize(Snapshot.serialize(snapshot, RedactionConfig.default(), SnapshotLimits {})?, RedactionConfig.default(), SnapshotLimits {})?
+    assert restored.outcome == .Failed(.InvalidUrl)
+}
+
+test "JSON round-trip and serialization are deterministic" {
+    let snapshot = Snapshot.create("stable", 103, response_result(200, "{\"ok\":true}", []), RedactionConfig.default())?
+    let first = Snapshot.serialize(snapshot, RedactionConfig.default(), SnapshotLimits {})?
+    let second = Snapshot.serialize(snapshot, RedactionConfig.default(), SnapshotLimits {})?
+    assert first == second
+    let restored = Snapshot.deserialize(first, RedactionConfig.default(), SnapshotLimits {})?
+    let expected = Snapshot.deserialize(first, RedactionConfig.default(), SnapshotLimits {})?
+    assert restored == expected
+}
+
+test "non-JSON UTF-8 and empty response bodies are preserved" {
+    let text_snapshot = Snapshot.create("text", 104, response_result(200, "plain text ✓", []), RedactionConfig.default())?
+    let empty_snapshot = Snapshot.create("empty", 105, response_result(204, "", []), RedactionConfig.default())?
+    let restored_text = Snapshot.deserialize(Snapshot.serialize(text_snapshot, RedactionConfig.default(), SnapshotLimits {})?, RedactionConfig.default(), SnapshotLimits {})?
+    let restored_empty = Snapshot.deserialize(Snapshot.serialize(empty_snapshot, RedactionConfig.default(), SnapshotLimits {})?, RedactionConfig.default(), SnapshotLimits {})?
+    match restored_text.outcome {
+        .Response(response) => assert response.body == "plain text ✓",
+        .Failed(_) => assert false,
+    }
+    match restored_empty.outcome {
+        .Response(response) => assert response.body == "",
+        .Failed(_) => assert false,
+    }
+}
+
+test "duplicate response headers survive snapshot round-trip" {
+    let headers: Vec<bloodprobe.core.Header> = []
+    headers.push(bloodprobe.core.Header { name: "X-Repeat", value: "one" })
+    headers.push(bloodprobe.core.Header { name: "X-Repeat", value: "two" })
+    let snapshot = Snapshot.create("duplicates", 106, response_result(200, "ok", headers), RedactionConfig.default())?
+    let restored = Snapshot.deserialize(Snapshot.serialize(snapshot, RedactionConfig.default(), SnapshotLimits {})?, RedactionConfig.default(), SnapshotLimits {})?
+    match restored.outcome {
+        .Response(response) => {
+            assert response.headers.len() == 2
+            assert response.headers[0].value == "one"
+            assert response.headers[1].value == "two"
+        },
+        .Failed(_) => assert false,
+    }
+}
+
+test "sensitive headers query parameters and nested JSON fields are redacted" {
+    let result = bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest {
+            method: .Post,
+            url: "https://example.test/run?token=secret&%61pi_key=private&mode=safe#frag",
+            headers: [
+                bloodprobe.core.Header { name: "Authorization", value: "Bearer never-save" },
+                bloodprobe.core.Header { name: "Cookie", value: "sid=never-save" },
+                bloodprobe.core.Header { name: "X-Api-Key", value: "never-save" },
+                bloodprobe.core.Header { name: "X-Trace", value: "keep" },
+            ],
+            body: .Some("{\"profile\":{\"password\":\"secret\"},\"items\":[{\"token\":\"secret2\"}] }"),
+        },
+        outcome: .Response(bloodprobe.core.HttpResponse {
+            status_code: 200,
+            headers: [bloodprobe.core.Header { name: "Set-Cookie", value: "sid=secret" }],
+            body: "{\"access_token\":\"response-secret\",\"visible\":1}",
+        }),
+        duration_ms: 9,
+    }
+    let redaction = RedactionConfig {
+        sensitive_query_parameters: ["token", "api_key"],
+        sensitive_json_fields: ["password", "token", "access_token"],
+    }
+    let snapshot = Snapshot.create("redacted", 107, result, redaction)?
+    assert snapshot.request.url == "https://example.test/run?token=[REDACTED]&%61pi_key=[REDACTED]&mode=safe#frag"
+    assert snapshot.request.headers[0].value == SNAPSHOT_REDACTED
+    assert snapshot.request.headers[1].value == SNAPSHOT_REDACTED
+    assert snapshot.request.headers[2].value == SNAPSHOT_REDACTED
+    assert snapshot.request.headers[3].value == "keep"
+    assert snapshot.request.body == .Some("{\"profile\":{\"password\":\"[REDACTED]\"},\"items\":[{\"token\":\"[REDACTED]\"}]}")
+    match snapshot.outcome {
+        .Response(response) => {
+            assert response.headers[0].value == SNAPSHOT_REDACTED
+            assert response.body == "{\"access_token\":\"[REDACTED]\",\"visible\":1}"
+        },
+        .Failed(_) => assert false,
+    }
+}
+
+test "invalid snapshot JSON and missing required fields are rejected" {
+    let invalid = try { Snapshot.deserialize("{nope}", RedactionConfig.default(), SnapshotLimits {})?; false } catch {
+        SnapshotError.InvalidJson => true,
+        SnapshotError.InvalidIdentifier | SnapshotError.InvalidData | SnapshotError.InvalidUtf8 |
+        SnapshotError.InvalidSensitiveJson | SnapshotError.UnsupportedVersion { .. } |
+        SnapshotError.TooLarge { .. } | SnapshotError.BaselineExists => false,
+    }
+    let missing = try { Snapshot.deserialize("{}", RedactionConfig.default(), SnapshotLimits {})?; false } catch {
+        SnapshotError.InvalidJson => true,
+        SnapshotError.InvalidIdentifier | SnapshotError.InvalidData | SnapshotError.InvalidUtf8 |
+        SnapshotError.InvalidSensitiveJson | SnapshotError.UnsupportedVersion { .. } |
+        SnapshotError.TooLarge { .. } | SnapshotError.BaselineExists => false,
+    }
+    assert invalid
+    assert missing
+}
+
+test "unsupported snapshot version and snapshot size limit are rejected" {
+    let snapshot = Snapshot.create("versioned", 108, response_result(200, "ok", []), RedactionConfig.default())?
+    let text = Snapshot.serialize(snapshot, RedactionConfig.default(), SnapshotLimits {})?
+    let future = text.replace("\"format_version\":1", "\"format_version\":2")
+    let unsupported = try { Snapshot.deserialize(future, RedactionConfig.default(), SnapshotLimits {})?; false } catch {
+        SnapshotError.UnsupportedVersion { found: 2 } => true,
+        SnapshotError.InvalidIdentifier | SnapshotError.InvalidData | SnapshotError.InvalidJson |
+        SnapshotError.InvalidUtf8 | SnapshotError.InvalidSensitiveJson |
+        SnapshotError.UnsupportedVersion { .. } | SnapshotError.TooLarge { .. } |
+        SnapshotError.BaselineExists => false,
+    }
+    let too_small = try { Snapshot.serialize(snapshot, RedactionConfig.default(), SnapshotLimits { max_bytes: 10 })?; false } catch {
+        SnapshotError.TooLarge { .. } => true,
+        SnapshotError.InvalidIdentifier | SnapshotError.InvalidData | SnapshotError.InvalidJson |
+        SnapshotError.InvalidUtf8 | SnapshotError.InvalidSensitiveJson |
+        SnapshotError.UnsupportedVersion { .. } | SnapshotError.BaselineExists => false,
+    }
+    assert unsupported
+    assert too_small
+}
+
+test "empty identifier and malformed sensitive JSON are rejected" {
+    let empty_id = try { Snapshot.create("", 109, response_result(200, "ok", []), RedactionConfig.default())?; false } catch {
+        SnapshotError.InvalidIdentifier => true,
+        SnapshotError.InvalidData | SnapshotError.InvalidJson | SnapshotError.InvalidUtf8 |
+        SnapshotError.InvalidSensitiveJson | SnapshotError.UnsupportedVersion { .. } |
+        SnapshotError.TooLarge { .. } | SnapshotError.BaselineExists => false,
+    }
+    let malformed = bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Post, url: "/", headers: [], body: .Some("{\"password\":") },
+        outcome: .Failed(.Transport), duration_ms: 1,
+    }
+    let rejected = try {
+        Snapshot.create("malformed", 110, malformed, RedactionConfig { sensitive_query_parameters: [], sensitive_json_fields: ["password"] })?
+        false
+    } catch {
+        SnapshotError.InvalidSensitiveJson => true,
+        SnapshotError.InvalidIdentifier | SnapshotError.InvalidData | SnapshotError.InvalidJson |
+        SnapshotError.InvalidUtf8 | SnapshotError.UnsupportedVersion { .. } |
+        SnapshotError.TooLarge { .. } | SnapshotError.BaselineExists => false,
+    }
+    assert empty_id
+    assert rejected
+}
+
+test "snapshot validation rejects invalid HTTP header fields" {
+    let invalid = Snapshot {
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        id: "invalid-header",
+        request: bloodprobe.core.TestRequest {
+            method: .Get,
+            url: "http://example.test/",
+            headers: [bloodprobe.core.Header { name: "Bad\nName", value: "value" }],
+            body: .None,
+        },
+        outcome: .Failed(.InvalidRequest),
+        duration_ms: 0,
+        captured_at_ms: 1,
+    }
+    let rejected = try { Snapshot.validate(invalid, SnapshotLimits {})?; false } catch {
+        SnapshotError.InvalidData => true,
+        SnapshotError.InvalidIdentifier | SnapshotError.InvalidJson | SnapshotError.InvalidUtf8 |
+        SnapshotError.InvalidSensitiveJson | SnapshotError.UnsupportedVersion { .. } |
+        SnapshotError.TooLarge { .. } | SnapshotError.BaselineExists => false,
+    }
+    assert rejected
+}
+
+test "snapshot export is atomic and refuses baseline overwrite" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f03")?
+        let root = temp.path()
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = "${root}/baseline.json"
+        let snapshot = Snapshot.create("file", 111, response_result(200, "ok", []), RedactionConfig.default())?
+        bloodprobe.snapshot.files.export_file(path, snapshot, RedactionConfig.default(), SnapshotLimits {})?
+        let imported = bloodprobe.snapshot.files.import_file(path, RedactionConfig.default(), SnapshotLimits {})?
+        assert imported == snapshot
+        let overwrite = try {
+            bloodprobe.snapshot.files.export_file(path, snapshot, RedactionConfig.default(), SnapshotLimits {})?
+            false
+        } catch {
+            SnapshotError.BaselineExists => true,
+            SnapshotError.InvalidIdentifier | SnapshotError.InvalidData | SnapshotError.InvalidJson |
+            SnapshotError.InvalidUtf8 | SnapshotError.InvalidSensitiveJson |
+            SnapshotError.UnsupportedVersion { .. } | SnapshotError.TooLarge { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert overwrite
+    }
+}
+
+test "snapshot file import rejects data beyond configured size" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f03-size")?
+        let root = temp.path()
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = "${root}/oversized.json"
+        std.sys.Fs.write(path, std.bytes.of_str("123456789"))?
+        let rejected = try {
+            bloodprobe.snapshot.files.import_file(path, RedactionConfig.default(), SnapshotLimits { max_bytes: 4 })?
+            false
+        } catch {
+            SnapshotError.TooLarge { max_bytes: 4, actual_bytes: 9 } => true,
+            SnapshotError.InvalidIdentifier | SnapshotError.InvalidData | SnapshotError.InvalidJson |
+            SnapshotError.InvalidUtf8 | SnapshotError.InvalidSensitiveJson |
+            SnapshotError.UnsupportedVersion { .. } | SnapshotError.BaselineExists |
+            SnapshotError.TooLarge { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert rejected
+    }
+}
+
+test "real HTTP result exports and imports as an equivalent snapshot" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let result = bloodprobe.execution.execute(bloodprobe.core.TestRequest {
+            method: .Get,
+            url: "http://127.0.0.1:18088/fixtures/json?token=not-saved",
+            headers: [bloodprobe.core.Header { name: "Authorization", value: "Bearer not-saved" }],
+            body: .None,
+        }, bloodprobe.execution.HttpExecutionConfig.default())
+        let redaction = RedactionConfig { sensitive_query_parameters: ["token"], sensitive_json_fields: [] }
+        let snapshot = Snapshot.create("http-integration", 112, result, redaction)?
+        let temp = std.test.TempDir.with_prefix("bloodprobe-f03-live")?
+        let root = temp.path()
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = "${root}/http-snapshot.json"
+        bloodprobe.snapshot.files.export_file(path, snapshot, redaction, SnapshotLimits {})?
+        let raw_file = std.sys.Fs.read_text(path)?
+        assert !raw_file.contains("not-saved")
+        assert !raw_file.contains("Bearer")
+        let restored = bloodprobe.snapshot.files.import_file(path, redaction, SnapshotLimits {})?
+        assert restored == snapshot
+        assert restored.request.url == "http://127.0.0.1:18088/fixtures/json?token=[REDACTED]"
+    }
+}

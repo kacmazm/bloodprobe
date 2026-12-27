@@ -1,0 +1,57 @@
+namespace bloodprobe.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HttpMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TestRequest {
+    pub method: HttpMethod
+    pub url: str
+    pub headers: Vec<Header>
+    pub body: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HttpResponse {
+    pub status_code: u16
+    pub headers: Vec<Header>
+    pub body: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExecutionError {
+    InvalidRequest,
+    InvalidUrl,
+    ConnectionFailure,
+    Timeout { timeout_ms: u64 },
+    ResponseTooLarge { max_bytes: u64, observed_bytes: u64 },
+    InvalidResponseEncoding,
+    Transport,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ExecutionOutcome {
+    Response(HttpResponse),
+    Failed(ExecutionError),
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExecutionResult {
+    pub request: TestRequest
+    pub outcome: ExecutionOutcome
+    pub duration_ms: u64
+}

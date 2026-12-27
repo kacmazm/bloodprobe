@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">BloodProbe mark</title>
+  <rect x="3" y="3" width="58" height="58" rx="16" fill="#241c22" stroke="#e85c6b" stroke-width="2"/>
+  <g fill="none" stroke="#f06473" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M19 32 32 19l13 13-13 13z"/>
+    <path d="M19 32h26M32 19v26"/>
+  </g>
+  <g fill="#ffd3d8"><circle cx="19" cy="32" r="4"/><circle cx="32" cy="19" r="4"/><circle cx="45" cy="32" r="4"/><circle cx="32" cy="45" r="4"/></g>
+</svg>

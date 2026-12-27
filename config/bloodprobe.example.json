@@ -1,0 +1,18 @@
+{
+  "database_path": "./data/bloodprobe.sqlite",
+  "port": 8787,
+  "bind_any": false,
+  "access_token": "REPLACE_WITH_A_RANDOM_TOKEN_OF_AT_LEAST_32_CHARACTERS",
+  "static_root": "./share/bloodprobe/frontend",
+  "allowed_hosts": ["127.0.0.1:8787"],
+  "allowed_origins": ["http://127.0.0.1:8787"],
+  "allowed_target_origins": [],
+  "allow_state_changes": false,
+  "allow_private_targets": false,
+  "allow_external_targets": false,
+  "max_request_bytes": 1048576,
+  "max_page_size": 100,
+  "sensitive_query_parameters": ["token", "api_key", "apikey"],
+  "sensitive_json_fields": ["password", "secret", "access_token"],
+  "sensitive_headers": ["authorization", "cookie", "set-cookie", "x-api-key"]
+}

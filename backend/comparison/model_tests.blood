@@ -1,0 +1,240 @@
+namespace bloodprobe.comparison
+
+test "difference records a typed change and optional values" {
+    let difference = Difference {
+        kind: .StatusCode,
+        path: "status_code",
+        before: .Some("200"),
+        after: .Some("503"),
+    }
+
+    assert difference.kind == DifferenceKind.StatusCode
+    assert difference.path == "status_code"
+    assert difference.before == .Some("200")
+    assert difference.after == .Some("503")
+}
+
+test "added values can omit a before value" {
+    let difference = Difference {
+        kind: .HeaderAdded,
+        path: "headers.x-trace-id",
+        before: .None,
+        after: .Some("trace-1"),
+    }
+
+    assert difference.before.is_none()
+    assert difference.after == .Some("trace-1")
+}
+
+priv fn response_snapshot(id: str, status: u16, body: str, headers: Vec<bloodprobe.core.Header>) -> bloodprobe.snapshot.Snapshot fails { bloodprobe.snapshot.SnapshotError } {
+    bloodprobe.snapshot.Snapshot.create(id, 100, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test/data", headers: [], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: status, headers: headers.clone(), body: body.clone() }),
+        duration_ms: 8,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+}
+
+priv fn compare_body_pair(before: str, after: str, options: CompareOptions) -> Vec<Difference> fails { CompareError, bloodprobe.snapshot.SnapshotError } {
+    compare(
+        response_snapshot("before", 200, before, [])?,
+        response_snapshot("after", 200, after, [])?,
+        options,
+        bloodprobe.snapshot.RedactionConfig.default(),
+    )?
+}
+
+test "identical snapshots produce no differences and ignore metadata" {
+    let left = response_snapshot("left", 200, "{\"ok\":true}", [])?
+    let right = response_snapshot("right", 200, "{ \"ok\" : true }", [])?
+    let differences = compare(left, right, CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+    assert differences.len() == 0
+}
+
+test "JSON object order and insignificant whitespace are ignored" {
+    let differences = compare_body_pair("{\"a\":1,\"b\":{\"x\":true}}", "{ \"b\" : { \"x\": true }, \"a\" : 1 }", CompareOptions.default())?
+    assert differences.len() == 0
+}
+
+test "added removed changed typed and nested JSON fields have paths" {
+    let differences = compare_body_pair("{\"keep\":1,\"gone\":2,\"nested\":{\"x\":true},\"type\":1}", "{\"keep\":1,\"new\":3,\"nested\":{\"x\":false},\"type\":\"1\"}", CompareOptions.default())?
+    assert differences.len() == 4
+    let removed = differences[0].kind == .JsonFieldRemoved && differences[0].path == "/response/body/gone"
+    let nested = differences[1].kind == .JsonValueChanged && differences[1].path == "/response/body/nested/x"
+    let added = differences[2].kind == .JsonFieldAdded && differences[2].path == "/response/body/new"
+    let changed_type = differences[3].kind == .JsonTypeChanged && differences[3].path == "/response/body/type"
+    assert removed && added && nested && changed_type
+}
+
+test "arrays preserve order and report length changes" {
+    let reordered = compare_body_pair("[1,2]", "[2,1]", CompareOptions.default())?
+    assert reordered.len() == 2
+    assert reordered[0].path == "/response/body/0"
+    let longer = compare_body_pair("[1]", "[1,2]", CompareOptions.default())?
+    assert longer.len() == 1
+    assert longer[0].kind == .ArrayItemAdded
+    assert longer[0].path == "/response/body/1"
+}
+
+test "null differs from a missing property and root scalar JSON is supported" {
+    let absent = compare_body_pair("{\"x\":null}", "{}", CompareOptions.default())?
+    assert absent.len() == 1
+    assert absent[0].kind == .JsonFieldRemoved
+    let scalar = compare_body_pair("null", "false", CompareOptions.default())?
+    assert scalar.len() == 1
+    assert scalar[0].kind == .JsonTypeChanged
+}
+
+test "numeric comparison uses exact JSON number lexemes" {
+    let differences = compare_body_pair("{\"n\":900719925474099312345}", "{\"n\":900719925474099312346}", CompareOptions.default())?
+    assert differences.len() == 1
+    assert differences[0].before == .Some("900719925474099312345")
+    let decimal = compare_body_pair("1", "1.0", CompareOptions.default())?
+    assert decimal.len() == 1
+}
+
+test "JSON Pointer escapes slash and tilde in property names" {
+    let differences = compare_body_pair("{\"a/b~c\":1}", "{\"a/b~c\":2}", CompareOptions.default())?
+    assert differences.len() == 1
+    assert differences[0].path == "/response/body/a~1b~0c"
+}
+
+test "duplicate object keys produce explicit ambiguity differences" {
+    let differences = compare_body_pair("{\"x\":1,\"x\":2}", "{\"x\":1}", CompareOptions.default())?
+    assert differences.len() == 1
+    assert differences[0].kind == .JsonDuplicateKeys
+}
+
+test "ignored JSON Pointer paths are ignored recursively" {
+    let options = CompareOptions { ignored_paths: ["/response/body/generated/id"] }
+    let differences = compare_body_pair("{\"generated\":{\"id\":1},\"ok\":true}", "{\"generated\":{\"id\":2},\"ok\":true}", options)?
+    assert differences.len() == 0
+}
+
+test "header names compare case insensitively and ignored names are configurable" {
+    let left_headers: Vec<bloodprobe.core.Header> = [bloodprobe.core.Header { name: "X-Trace", value: "a" }]
+    let right_headers: Vec<bloodprobe.core.Header> = [bloodprobe.core.Header { name: "x-trace", value: "a" }]
+    let equal = compare(
+        response_snapshot("h1", 200, "", left_headers)?,
+        response_snapshot("h2", 200, "", right_headers)?,
+        CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+    assert equal.len() == 0
+    let left = response_snapshot("h3", 200, "", [bloodprobe.core.Header { name: "X-Trace", value: "a" }])?
+    let right = response_snapshot("h4", 200, "", [bloodprobe.core.Header { name: "x-trace", value: "b" }])?
+    let ignored = compare(left, right, CompareOptions { ignored_headers: ["X-TRACE"] }, bloodprobe.snapshot.RedactionConfig.default())?
+    assert ignored.len() == 0
+}
+
+test "volatile header preset ignores only exact case-insensitive names" {
+    let baseline_headers: Vec<bloodprobe.core.Header> = [
+        bloodprobe.core.Header { name: "Date", value: "Mon, 01 Jan 2024 00:00:00 GMT" },
+        bloodprobe.core.Header { name: "Age", value: "2" },
+        bloodprobe.core.Header { name: "CF-Ray", value: "ray-a" },
+        bloodprobe.core.Header { name: "Report-To", value: "group-a" },
+        bloodprobe.core.Header { name: "X-Contract-Version", value: "v1" },
+    ]
+    let candidate_headers: Vec<bloodprobe.core.Header> = [
+        bloodprobe.core.Header { name: "date", value: "Tue, 02 Jan 2024 00:00:00 GMT" },
+        bloodprobe.core.Header { name: "age", value: "3" },
+        bloodprobe.core.Header { name: "cf-ray", value: "ray-b" },
+        bloodprobe.core.Header { name: "report-to", value: "group-b" },
+        bloodprobe.core.Header { name: "x-contract-version", value: "v2" },
+    ]
+    let before = response_snapshot("volatile-before", 200, "{\"ok\":true}", baseline_headers)?
+    let after = response_snapshot("volatile-after", 200, "{\"ok\":false}", candidate_headers)?
+    let no_filter = compare(before.clone(), after.clone(), CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+    assert no_filter.len() == 6
+    let filtered = compare(before, after, CompareOptions {
+        ignored_headers: ["DATE", "aGe", "cf-RAY", "REPORT-to"],
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    assert filtered.len() == 2
+    assert filtered[0].path == "/response/headers/x-contract-version"
+    assert filtered[1].path == "/response/body/ok"
+}
+
+test "repeated header values remain ordered and are compared as a list" {
+    let a: Vec<bloodprobe.core.Header> = [bloodprobe.core.Header { name: "X-Multi", value: "one" }, bloodprobe.core.Header { name: "x-multi", value: "two" }]
+    let b: Vec<bloodprobe.core.Header> = [bloodprobe.core.Header { name: "X-Multi", value: "two" }, bloodprobe.core.Header { name: "x-multi", value: "one" }]
+    let differences = compare(response_snapshot("h5", 200, "", a)?, response_snapshot("h6", 200, "", b)?, CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+    assert differences.len() == 1
+    assert differences[0].kind == .HeaderChanged
+    assert differences[0].path == "/response/headers/x-multi"
+}
+
+test "status and plain text changes are reported without exposing body text" {
+    let left = response_snapshot("status-a", 200, "safe old private-text", [])?
+    let right = response_snapshot("status-b", 500, "safe new private-text", [])?
+    let differences = compare(left, right, CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+    assert differences.len() == 2
+    assert differences[0].kind == .StatusCode
+    assert differences[1].kind == .BodyChanged
+    assert differences[1].before == .Some("[text body omitted]")
+    assert !std.text.show(differences).contains("private-text")
+}
+
+test "malformed JSON fails explicitly and incompatible JSON text formats are reported" {
+    let malformed = try { compare_body_pair("{\"broken\":", "{}", CompareOptions.default())?; false } catch {
+        CompareError.MalformedJson { .. } => true,
+        other => { assert false; false },
+    }
+    let format = compare_body_pair("{\"x\":1}", "plain", CompareOptions.default())?
+    assert malformed
+    assert format.len() == 1
+    assert format[0].kind == .BodyFormatChanged
+}
+
+test "redaction prevents configured secrets from appearing in differences" {
+    let left = bloodprobe.snapshot.Snapshot.create("secret-a", 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [bloodprobe.core.Header { name: "Authorization", value: "Bearer secret-A" }], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: 200, headers: [], body: "{\"password\":\"secret-A\"}" }), duration_ms: 1,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let right = bloodprobe.snapshot.Snapshot.create("secret-b", 2, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [bloodprobe.core.Header { name: "Authorization", value: "Bearer secret-B" }], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: 200, headers: [], body: "{\"password\":\"secret-B\"}" }), duration_ms: 2,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let redaction = bloodprobe.snapshot.RedactionConfig { sensitive_json_fields: ["password"] }
+    let differences = compare(left, right, CompareOptions.default(), redaction)?
+    assert differences.len() == 0
+    assert !std.text.show(differences).contains("secret-")
+}
+
+test "outcome and typed error transitions are explicit" {
+    let response = response_snapshot("r", 200, "ok", [])?
+    let failed = bloodprobe.snapshot.Snapshot.create("f", 1, bloodprobe.core.ExecutionResult {
+        request: bloodprobe.core.TestRequest { method: .Get, url: "http://example.test", headers: [], body: .None },
+        outcome: .Failed(.Timeout { timeout_ms: 50 }), duration_ms: 50,
+    }, bloodprobe.snapshot.RedactionConfig.default())?
+    let changed = compare(response, failed, CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+    assert changed.len() == 1
+    assert changed[0].kind == .OutcomeChanged
+    let failed_a = bloodprobe.snapshot.Snapshot.create("fa", 1, bloodprobe.core.ExecutionResult { request: bloodprobe.core.TestRequest { method: .Get, url: "x", headers: [], body: .None }, outcome: .Failed(.ConnectionFailure), duration_ms: 1 }, bloodprobe.snapshot.RedactionConfig.default())?
+    let failed_b = bloodprobe.snapshot.Snapshot.create("fb", 2, bloodprobe.core.ExecutionResult { request: bloodprobe.core.TestRequest { method: .Get, url: "x", headers: [], body: .None }, outcome: .Failed(.InvalidUrl), duration_ms: 1 }, bloodprobe.snapshot.RedactionConfig.default())?
+    let errors = compare(failed_a, failed_b, CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+    assert errors.len() == 1
+    assert errors[0].kind == .ExecutionErrorChanged
+}
+
+test "difference order is deterministic by structural traversal" {
+    let first = compare_body_pair("{\"z\":1,\"a\":1}", "{\"z\":2,\"a\":2}", CompareOptions.default())?
+    let second = compare_body_pair("{\"a\":1,\"z\":1}", "{\"a\":2,\"z\":2}", CompareOptions.default())?
+    assert first == second
+    assert first[0].path == "/response/body/a"
+    assert first[1].path == "/response/body/z"
+}
+
+test "depth input and difference limits fail instead of returning partial results" {
+    let deep = try { compare_body_pair("{\"a\":{\"b\":1}}", "{\"a\":{\"b\":2}}", CompareOptions { max_depth: 1 })?; false } catch {
+        CompareError.DepthLimit { max_depth: 1 } => true,
+        other => { assert false; false },
+    }
+    let input = try { compare_body_pair("{}", "{}", CompareOptions { max_input_bytes: 1 })?; false } catch {
+        CompareError.InputTooLarge { .. } => true,
+        other => { assert false; false },
+    }
+    let diffs = try { compare_body_pair("[1,2]", "[3,4]", CompareOptions { max_differences: 1 })?; false } catch {
+        CompareError.DifferenceLimit { max_differences: 1 } => true,
+        other => { assert false; false },
+    }
+    assert deep
+    assert input
+    assert diffs
+}

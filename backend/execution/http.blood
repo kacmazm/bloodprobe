@@ -1,0 +1,116 @@
+namespace bloodprobe.execution
+
+@derive(Copy, Eq, Show)
+pub struct HttpExecutionConfig {
+    pub connect_timeout_ms: u64 = 10_000,
+    pub headers_timeout_ms: u64 = 30_000,
+    pub total_timeout_ms: u64 = 60_000,
+    pub idle_timeout_ms: u64 = 30_000,
+    pub max_response_bytes: u64 = 8388608,
+}
+
+pub fn HttpExecutionConfig.default() -> HttpExecutionConfig { HttpExecutionConfig {} }
+
+priv fn to_http_method(method: bloodprobe.core.HttpMethod) -> http.Method {
+    match method {
+        .Get => http.Method.Get,
+        .Head => http.Method.Head,
+        .Post => http.Method.Post,
+        .Put => http.Method.Put,
+        .Patch => http.Method.Patch,
+        .Delete => http.Method.Delete,
+        .Options => http.Method.Options,
+    }
+}
+
+priv fn request(verb: bloodprobe.core.HttpMethod, input: bloodprobe.core.TestRequest, config: HttpExecutionConfig) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.new(to_http_method(verb), input.url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: config.connect_timeout_ms,
+            headers_ms: config.headers_timeout_ms,
+            total_ms: config.total_timeout_ms,
+            idle_ms: config.idle_timeout_ms,
+        })
+        .with_max_response_bytes(config.max_response_bytes)
+    let cur = req
+    for i in 0..input.headers.len() {
+        cur = cur.with_added_header(input.headers[i].name, input.headers[i].value)?
+    }
+    match input.body {
+        .None => (),
+        .Some(body) => { cur = cur.with_text_body(body) },
+    }
+    cur
+}
+
+priv fn map_request_error(kind: http.RequestError, config: HttpExecutionConfig) -> bloodprobe.core.ExecutionError {
+    match kind {
+            .InvalidUrl { .. } => .InvalidUrl,
+            .InvalidHeader { .. } => .InvalidRequest,
+            .Timeout { phase } => .Timeout { timeout_ms: match phase {
+                .Connect => config.connect_timeout_ms,
+                .Header => config.headers_timeout_ms,
+                .Idle => config.idle_timeout_ms,
+                .Total => config.total_timeout_ms,
+            } },
+            .Connect { .. } | .Dns { .. } => .ConnectionFailure,
+            .Insecure | .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } |
+            .Tls { .. } | .Cancelled | .Transport { .. } | .BodyRead { .. } => .Transport,
+    }
+}
+
+priv fn map_response_error(kind: http.ResponseError) -> bloodprobe.core.ExecutionError {
+    match kind {
+            .BodyTooLarge { seen, max } => .ResponseTooLarge { max_bytes: max, observed_bytes: seen },
+            .Status | .Decode { .. } | .Malformed { .. } => .Transport,
+    }
+}
+
+priv fn response_headers(headers: http.ClientHeaders) -> Vec<bloodprobe.core.Header> fails { std.Malformed } {
+    let out: Vec<bloodprobe.core.Header> = []
+    let entries = headers.entries()
+    for i in 0..entries.len {
+        let value: str = std.text.from_utf8_slice(entries[i].value.view_of())?
+        out.push(bloodprobe.core.Header { name: entries[i].name.clone(), value })
+    }
+    out
+}
+
+pub fn execute(move input: bloodprobe.core.TestRequest, config: HttpExecutionConfig) -> bloodprobe.core.ExecutionResult needs { http.Client } {
+    let started = std.perf.now_ns()
+    let req = try {
+        request(input.method, input, config)?
+    } catch {
+        http.InvalidHeader.EmptyName => return invalid_request_result(input, started),
+        http.InvalidHeader.BadNameByte { .. } => return invalid_request_result(input, started),
+        http.InvalidHeader.BadValueByte { .. } => return invalid_request_result(input, started),
+        http.InvalidHeader.EmptyBearerToken => return invalid_request_result(input, started),
+    }
+    let outcome: bloodprobe.core.ExecutionOutcome = try {
+        let resp = http.Client.execute(req)?
+        try {
+            let headers = response_headers(resp.headers)?
+            let body = std.text.from_utf8_slice(resp.body.view_of())?
+            .Response(bloodprobe.core.HttpResponse { status_code: resp.status, headers, body })
+        } catch {
+            std.Malformed { .. } => .Failed(.InvalidResponseEncoding),
+        }
+    } catch {
+        http.ClientError.Request { method: _, url: _, kind } => .Failed(map_request_error(kind, config)),
+        http.ClientError.Response { kind, .. } => .Failed(map_response_error(kind)),
+    }
+    let elapsed = std.perf.now_ns() - started
+    bloodprobe.core.ExecutionResult {
+        request: input,
+        outcome,
+        duration_ms: elapsed / 1_000_000,
+    }
+}
+
+priv fn invalid_request_result(move input: bloodprobe.core.TestRequest, started: u64) -> bloodprobe.core.ExecutionResult {
+    bloodprobe.core.ExecutionResult {
+        request: input,
+        outcome: .Failed(.InvalidRequest),
+        duration_ms: (std.perf.now_ns() - started) / 1_000_000,
+    }
+}

@@ -1,0 +1,468 @@
+namespace bloodprobe.regression
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RegressionSeverity { Info, Warning, Error, Critical }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TestVerdict { Pass, PassWithWarnings, Fail, Inconclusive }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RegressionCategory {
+    StatusChange,
+    JsonFieldRemoved,
+    JsonFieldAdded,
+    JsonTypeChanged,
+    JsonValueChanged,
+    ArrayStructure,
+    HeaderChange,
+    ResponseErrorTransition,
+    ExecutionErrorChange,
+    Other,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PolicyRule {
+    pub category: RegressionCategory
+    pub severity: RegressionSeverity
+    pub breaks_contract: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RegressionPolicy {
+    pub version: str = "1"
+    pub rules: Vec<PolicyRule> = []
+}
+
+pub fn RegressionPolicy.default() -> RegressionPolicy {
+    RegressionPolicy {
+        version: "1",
+        rules: [
+            PolicyRule { category: .StatusChange, severity: .Error, breaks_contract: true },
+            PolicyRule { category: .JsonFieldRemoved, severity: .Error, breaks_contract: true },
+            PolicyRule { category: .JsonFieldAdded, severity: .Info, breaks_contract: false },
+            PolicyRule { category: .JsonTypeChanged, severity: .Error, breaks_contract: true },
+            PolicyRule { category: .JsonValueChanged, severity: .Warning, breaks_contract: false },
+            PolicyRule { category: .ArrayStructure, severity: .Error, breaks_contract: true },
+            PolicyRule { category: .HeaderChange, severity: .Warning, breaks_contract: false },
+            PolicyRule { category: .ResponseErrorTransition, severity: .Critical, breaks_contract: true },
+            PolicyRule { category: .ExecutionErrorChange, severity: .Error, breaks_contract: true },
+            PolicyRule { category: .Other, severity: .Warning, breaks_contract: false },
+        ],
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AssertionKind {
+    ExpectedStatus,
+    JsonPathExists,
+    JsonValueEquals,
+    JsonTypeIs,
+    RequiredHeader,
+    HeaderValueEquals,
+    DurationBudget,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum JsonValueType { Null, Boolean, Number, String, Object, Array }
+
+@derive(Eq, Show, std.Json)
+pub enum AssertionRule {
+    ExpectedStatus { status: u16 },
+    JsonPathExists { path: str },
+    JsonValueEquals { path: str, expected_json: str },
+    JsonTypeIs { path: str, expected_type: JsonValueType },
+    RequiredHeader { name: str },
+    HeaderValueEquals { name: str, expected: str },
+    DurationBudget { max_ms: u64 },
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AssertionVerdict { Pass, Fail, Inconclusive }
+
+@derive(Eq, Show, std.Json)
+pub struct AssertionResult {
+    pub index: u64
+    pub kind: AssertionKind
+    pub verdict: AssertionVerdict
+    pub path: Option<str>
+    pub explanation: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClassifiedDifference {
+    pub difference: bloodprobe.comparison.Difference
+    pub category: RegressionCategory
+    pub severity: RegressionSeverity
+    pub breaks_contract: bool
+    pub explanation: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SeverityCounts {
+    pub info: u64 = 0
+    pub warning: u64 = 0
+    pub error: u64 = 0
+    pub critical: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RegressionReport {
+    pub policy_version: str
+    pub baseline_id: str
+    pub candidate_id: str
+    pub verdict: TestVerdict
+    pub severity_counts: SeverityCounts
+    pub differences: Vec<ClassifiedDifference>
+    pub assertions: Vec<AssertionResult>
+    pub comparison_error: Option<bloodprobe.comparison.CompareError>
+    pub explanations: Vec<str>
+    pub ignored_headers: Vec<str> = []
+}
+
+pub fn classify(differences: Vec<bloodprobe.comparison.Difference>, policy: RegressionPolicy) -> Vec<ClassifiedDifference> {
+    let classified: Vec<ClassifiedDifference> = []
+    for i in 0..differences.len() {
+        let difference = differences[i].clone()
+        let category = category_for(difference)
+        let rule = rule_for(category, policy)
+        classified.push(ClassifiedDifference {
+            difference,
+            category,
+            severity: rule.severity,
+            breaks_contract: rule.breaks_contract,
+            explanation: category_explanation(category),
+        })
+    }
+    classified
+}
+
+priv fn category_for(difference: bloodprobe.comparison.Difference) -> RegressionCategory {
+    match difference.kind {
+        .StatusCode => .StatusChange,
+        .HeaderAdded | .HeaderRemoved | .HeaderChanged => .HeaderChange,
+        .JsonFieldAdded => .JsonFieldAdded,
+        .JsonFieldRemoved => .JsonFieldRemoved,
+        .ArrayItemAdded | .ArrayItemRemoved => .ArrayStructure,
+        .JsonTypeChanged => .JsonTypeChanged,
+        .JsonValueChanged | .BodyChanged => .JsonValueChanged,
+        .OutcomeChanged => .ResponseErrorTransition,
+        .ExecutionErrorChanged => .ExecutionErrorChange,
+        .BodyFormatChanged | .JsonDuplicateKeys => .Other,
+    }
+}
+
+priv fn rule_for(category: RegressionCategory, policy: RegressionPolicy) -> PolicyRule {
+    let selected = PolicyRule { category, severity: .Warning, breaks_contract: false }
+    for i in 0..policy.rules.len() {
+        let rule = policy.rules[i]
+        if rule.category == category { selected = rule }
+    }
+    selected
+}
+
+priv fn category_explanation(category: RegressionCategory) -> str {
+    match category {
+        .StatusChange => "HTTP status changed between baseline and candidate",
+        .JsonFieldRemoved => "JSON property was removed; policy decides whether it violates the contract",
+        .JsonFieldAdded => "JSON property was added; additions are informational by default",
+        .JsonTypeChanged => "JSON value type changed",
+        .JsonValueChanged => "JSON value changed; this alone is not a breaking-change claim",
+        .ArrayStructure => "Array structure or length changed",
+        .HeaderChange => "Response header set or value changed",
+        .ResponseErrorTransition => "Successful response and execution-error outcomes changed",
+        .ExecutionErrorChange => "Typed execution error changed",
+        .Other => "Response body format or JSON object-key ambiguity changed",
+    }
+}
+
+pub fn evaluate(
+    baseline: bloodprobe.snapshot.Snapshot,
+    candidate: bloodprobe.snapshot.Snapshot,
+    policy: RegressionPolicy,
+    assertions: Vec<AssertionRule>,
+    compare_options: bloodprobe.comparison.CompareOptions,
+    redaction: bloodprobe.snapshot.RedactionConfig,
+) -> RegressionReport {
+    let baseline_failed = matches_failed(baseline)
+    let ignored_headers = compare_options.ignored_headers.clone()
+    let mut_diffs: Vec<bloodprobe.comparison.Difference> = []
+    let comparison_error = if baseline_failed {
+        Option<bloodprobe.comparison.CompareError>.None
+    } else {
+        try {
+            mut_diffs = bloodprobe.comparison.compare(baseline.clone(), candidate.clone(), compare_options, redaction)?
+            Option<bloodprobe.comparison.CompareError>.None
+        } catch { error => Option.Some(error) }
+    }
+    let classified = classify(mut_diffs, policy)
+    let assertion_results = evaluate_assertions(candidate.clone(), assertions, redaction)
+    let counts = count_severity(classified)
+    let verdict = select_verdict(classified, assertion_results, comparison_error, baseline_failed)
+    let explanations: Vec<str> = []
+    if baseline_failed { explanations.push("Baseline execution failed; regression comparison is inconclusive") }
+    if comparison_error.is_some() { explanations.push("Semantic comparison failed; no passing verdict is possible") }
+    for i in 0..assertion_results.len() {
+        if assertion_results[i].verdict != AssertionVerdict.Pass { explanations.push(assertion_results[i].explanation.clone()) }
+    }
+    RegressionReport {
+        policy_version: policy.version.clone(),
+        baseline_id: baseline.id.clone(),
+        candidate_id: candidate.id.clone(),
+        verdict,
+        severity_counts: counts,
+        differences: classified,
+        assertions: assertion_results,
+        comparison_error,
+        explanations,
+        ignored_headers,
+    }
+}
+
+priv fn matches_failed(snapshot: bloodprobe.snapshot.Snapshot) -> bool {
+    match snapshot.outcome { .Failed(_) => true, .Response(_) => false }
+}
+
+priv fn count_severity(differences: Vec<ClassifiedDifference>) -> SeverityCounts {
+    let counts = SeverityCounts {}
+    for i in 0..differences.len() {
+        match differences[i].severity {
+            .Info => counts.info += 1,
+            .Warning => counts.warning += 1,
+            .Error => counts.error += 1,
+            .Critical => counts.critical += 1,
+        }
+    }
+    counts
+}
+
+priv fn select_verdict(
+    differences: Vec<ClassifiedDifference>,
+    assertions: Vec<AssertionResult>,
+    comparison_error: Option<bloodprobe.comparison.CompareError>,
+    baseline_failed: bool,
+) -> TestVerdict {
+    let mut_fail = false
+    let mut_inconclusive = baseline_failed || comparison_error.is_some()
+    let mut_warning = false
+    for i in 0..differences.len() {
+        if differences[i].breaks_contract { mut_fail = true }
+        if differences[i].severity == RegressionSeverity.Warning { mut_warning = true }
+    }
+    for i in 0..assertions.len() {
+        match assertions[i].verdict {
+            .Pass => (),
+            .Fail => mut_fail = true,
+            .Inconclusive => mut_inconclusive = true,
+        }
+    }
+    if mut_fail { TestVerdict.Fail }
+    else if mut_inconclusive { TestVerdict.Inconclusive }
+    else if mut_warning { TestVerdict.PassWithWarnings }
+    else { TestVerdict.Pass }
+}
+
+priv fn evaluate_assertions(move snapshot: bloodprobe.snapshot.Snapshot, rules: Vec<AssertionRule>, redaction: bloodprobe.snapshot.RedactionConfig) -> Vec<AssertionResult> {
+    let safe = try { bloodprobe.snapshot.Snapshot.redacted(move snapshot, redaction, bloodprobe.snapshot.SnapshotLimits {})? } catch {
+        bloodprobe.snapshot.SnapshotError.InvalidIdentifier => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+        bloodprobe.snapshot.SnapshotError.InvalidData => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+        bloodprobe.snapshot.SnapshotError.InvalidJson => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+        bloodprobe.snapshot.SnapshotError.InvalidUtf8 => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+        bloodprobe.snapshot.SnapshotError.InvalidSensitiveJson => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+        bloodprobe.snapshot.SnapshotError.UnsupportedVersion { .. } => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+        bloodprobe.snapshot.SnapshotError.TooLarge { .. } => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+        bloodprobe.snapshot.SnapshotError.BaselineExists => return inconclusive_assertions(rules, "Snapshot redaction or validation failed"),
+    }
+    let results: Vec<AssertionResult> = []
+    for i in 0..rules.len() {
+        results.push(evaluate_assertion(safe, rules[i], i))
+    }
+    results
+}
+
+priv fn inconclusive_assertions(rules: Vec<AssertionRule>, explanation: str) -> Vec<AssertionResult> {
+    let results: Vec<AssertionResult> = []
+    for i in 0..rules.len() {
+        results.push(result(i, assertion_kind(rules[i]), .Inconclusive, assertion_path(rules[i]), explanation))
+    }
+    results
+}
+
+priv fn assertion_kind(rule: AssertionRule) -> AssertionKind {
+    match rule {
+        .ExpectedStatus { .. } => .ExpectedStatus,
+        .JsonPathExists { .. } => .JsonPathExists,
+        .JsonValueEquals { .. } => .JsonValueEquals,
+        .JsonTypeIs { .. } => .JsonTypeIs,
+        .RequiredHeader { .. } => .RequiredHeader,
+        .HeaderValueEquals { .. } => .HeaderValueEquals,
+        .DurationBudget { .. } => .DurationBudget,
+    }
+}
+
+priv fn assertion_path(rule: AssertionRule) -> Option<str> {
+    match rule {
+        .JsonPathExists { path } | .JsonValueEquals { path, .. } | .JsonTypeIs { path, .. } => Option.Some(path.clone()),
+        .RequiredHeader { name } | .HeaderValueEquals { name, .. } => Option.Some("/response/headers/${std.text.lower(name)}"),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn evaluate_assertion(snapshot: view bloodprobe.snapshot.Snapshot, rule: view AssertionRule, index: u64) -> AssertionResult {
+    match (rule, snapshot.outcome) {
+        (.ExpectedStatus { status }, .Response(response)) => result(index, .ExpectedStatus, if response.status_code == status { .Pass } else { .Fail }, .None, if response.status_code == status { "Expected HTTP status matched" } else { "Expected HTTP status did not match" }),
+        (.ExpectedStatus { .. }, .Failed(_)) => result(index, .ExpectedStatus, .Inconclusive, .None, "HTTP status is unavailable because execution failed"),
+        (.JsonPathExists { path }, .Response(response)) => json_path_assert(index, .JsonPathExists, path, response.body, JsonPathMode.Exists, redaction_marker()),
+        (.JsonPathExists { path }, .Failed(_)) => result(index, .JsonPathExists, .Inconclusive, .Some(path.clone()), "JSON body is unavailable because execution failed"),
+        (.JsonValueEquals { path, expected_json }, .Response(response)) => json_path_assert(index, .JsonValueEquals, path, response.body, JsonPathMode.Equals(expected_json.clone()), redaction_marker()),
+        (.JsonValueEquals { path, .. }, .Failed(_)) => result(index, .JsonValueEquals, .Inconclusive, .Some(path.clone()), "JSON body is unavailable because execution failed"),
+        (.JsonTypeIs { path, expected_type }, .Response(response)) => json_path_assert(index, .JsonTypeIs, path, response.body, JsonPathMode.Type(expected_type), redaction_marker()),
+        (.JsonTypeIs { path, .. }, .Failed(_)) => result(index, .JsonTypeIs, .Inconclusive, .Some(path.clone()), "JSON body is unavailable because execution failed"),
+        (.RequiredHeader { name }, .Response(response)) => header_assert(index, .RequiredHeader, response.headers, name, Option<str>.None),
+        (.RequiredHeader { .. }, .Failed(_)) => result(index, .RequiredHeader, .Inconclusive, .None, "Response headers are unavailable because execution failed"),
+        (.HeaderValueEquals { name, expected }, .Response(response)) => header_assert(index, .HeaderValueEquals, response.headers, name, Option.Some(expected.clone())),
+        (.HeaderValueEquals { .. }, .Failed(_)) => result(index, .HeaderValueEquals, .Inconclusive, .None, "Response headers are unavailable because execution failed"),
+        (.DurationBudget { max_ms }, _) => result(index, .DurationBudget, if snapshot.duration_ms <= max_ms { .Pass } else { .Fail }, .None, if snapshot.duration_ms <= max_ms { "Execution duration was within the explicit budget" } else { "Execution duration exceeded the explicit budget" }),
+    }
+}
+
+@derive(Eq, Show)
+priv enum JsonPathMode { Exists, Equals(str), Type(JsonValueType) }
+
+priv fn json_path_assert(index: u64, kind: AssertionKind, path: str, body: str, mode: JsonPathMode, redacted_marker: str) -> AssertionResult {
+    let raw = try { resolve_json_pointer(body, path)? } catch {
+        std.json.Bad { .. } => return result(index, kind, .Inconclusive, .Some(path.clone()), "JSON assertion could not parse the response body"),
+        std.Malformed { .. } => return result(index, kind, .Inconclusive, .Some(path.clone()), "JSON assertion could not parse the response body"),
+    }
+    match raw {
+        .None => result(index, kind, .Fail, .Some(path.clone()), "JSON Pointer path does not exist or is not valid JSON"),
+        .Some(value) => {
+            let is_redacted = value == "\"${redacted_marker}\""
+            match mode {
+                .Exists => result(index, kind, .Pass, .Some(path.clone()), "JSON Pointer path exists"),
+                .Equals(expected) => if is_redacted {
+                    result(index, kind, .Inconclusive, .Some(path.clone()), "JSON equality cannot be confirmed because the value is redacted")
+                } else {
+                    match json_values_equal(value, expected) {
+                        .Some(equal) => result(index, kind, if equal { .Pass } else { .Fail }, .Some(path.clone()), if equal { "JSON value matched" } else { "JSON value did not match" }),
+                        .None => result(index, kind, .Inconclusive, .Some(path.clone()), "JSON equality could not be evaluated"),
+                    }
+                },
+                .Type(expected) => if is_redacted {
+                    result(index, kind, .Inconclusive, .Some(path.clone()), "JSON type cannot be confirmed because the value is redacted")
+                } else {
+                    let actual = json_type(value)
+                    result(index, kind, if actual == Option.Some(expected) { .Pass } else { .Fail }, .Some(path.clone()), if actual == Option.Some(expected) { "JSON value type matched" } else { "JSON value type did not match or was invalid" })
+                },
+            }
+        },
+    }
+}
+
+priv fn json_values_equal(left: str, right: str) -> Option<bool> {
+    let baseline = bloodprobe.snapshot.Snapshot {
+        format_version: bloodprobe.snapshot.SNAPSHOT_FORMAT_VERSION,
+        id: "assertion-expected",
+        request: bloodprobe.core.TestRequest { method: .Get, url: "assertion://json", headers: [], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: 200, headers: [], body: left.clone() }),
+        duration_ms: 0,
+        captured_at_ms: 0,
+    }
+    let candidate = bloodprobe.snapshot.Snapshot {
+        format_version: bloodprobe.snapshot.SNAPSHOT_FORMAT_VERSION,
+        id: "assertion-actual",
+        request: bloodprobe.core.TestRequest { method: .Get, url: "assertion://json", headers: [], body: .None },
+        outcome: .Response(bloodprobe.core.HttpResponse { status_code: 200, headers: [], body: right.clone() }),
+        duration_ms: 0,
+        captured_at_ms: 0,
+    }
+    match try { bloodprobe.comparison.compare(baseline, candidate, bloodprobe.comparison.CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())? } catch {
+        bloodprobe.comparison.CompareError.InvalidSnapshot => return Option<bool>.None,
+        bloodprobe.comparison.CompareError.MalformedJson { .. } => return Option<bool>.None,
+        bloodprobe.comparison.CompareError.InputTooLarge { .. } => return Option<bool>.None,
+        bloodprobe.comparison.CompareError.DepthLimit { .. } => return Option<bool>.None,
+        bloodprobe.comparison.CompareError.DifferenceLimit { .. } => return Option<bool>.None,
+    } {
+        differences => Option.Some(differences.is_empty()),
+    }
+}
+
+priv fn json_type(raw: str) -> Option<JsonValueType> {
+    let cursor = std.json.Cursor.new(raw)
+    match try { cursor.kind()? } catch { std.json.Bad { .. } => return Option<JsonValueType>.None } {
+        .Null => Option.Some(.Null),
+        .Bool => Option.Some(.Boolean),
+        .Number => Option.Some(.Number),
+        .Str => Option.Some(.String),
+        .Object => Option.Some(.Object),
+        .Array => Option.Some(.Array),
+    }
+}
+
+priv fn resolve_json_pointer(body: str, path: str) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    if path.is_empty() { return Option.Some(body.clone()) }
+    if !path.starts_with("/") { return Option<str>.None }
+    let segments = path.split("/")
+    let current_raw = body.clone()
+    for i in 1..segments.len() {
+        let segment = segments[i].replace("~1", "/").replace("~0", "~")
+        let cursor = std.json.Cursor.new(current_raw)
+        match cursor.kind()? {
+            .Object => {
+                let field = try { cursor.field(segment)? } catch { std.json.Bad { .. } => return Option<str>.None }
+                current_raw = std.text.from_utf8_slice(field.raw()?)?
+            },
+            .Array => {
+                let wanted = try { std.num.parse_u64(segment)? } catch {
+                    std.Malformed { .. } => return Option<str>.None,
+                    std.Overflow { .. } => return Option<str>.None,
+                }
+                let elems = cursor
+                let at: u64 = 0
+                let found = Option<str>.None
+                loop {
+                    match elems.next_elem()? {
+                        .None => break,
+                        .Some(value) => if at == wanted {
+                            found = Option.Some(std.text.from_utf8_slice(value.raw()?)?)
+                            break
+                        } else { at += 1 },
+                    }
+                }
+                let .Some(value) = found else { return Option<str>.None }
+                current_raw = value
+            },
+            _ => return Option<str>.None,
+        }
+    }
+    Option.Some(current_raw)
+}
+
+priv fn header_assert(index: u64, kind: AssertionKind, headers: Vec<bloodprobe.core.Header>, name: str, expected: Option<str>) -> AssertionResult {
+    let found = false
+    let matched = false
+    let redacted = false
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            found = true
+            match expected {
+                .None => matched = true,
+                .Some(value) => {
+                    if headers[i].value == value { matched = true }
+                    if headers[i].value == bloodprobe.snapshot.SNAPSHOT_REDACTED { redacted = true }
+                },
+            }
+        }
+    }
+    if !found { result(index, kind, .Fail, .Some("/response/headers/${std.text.lower(name)}"), "Required response header is missing") }
+    else if matched { result(index, kind, .Pass, .Some("/response/headers/${std.text.lower(name)}"), "Response header assertion matched") }
+    else if redacted { result(index, kind, .Inconclusive, .Some("/response/headers/${std.text.lower(name)}"), "Header value assertion cannot be confirmed because the value is redacted") }
+    else { result(index, kind, .Fail, .Some("/response/headers/${std.text.lower(name)}"), "No repeated response header value matched") }
+}
+
+priv fn result(index: u64, kind: AssertionKind, verdict: AssertionVerdict, path: Option<str>, explanation: str) -> AssertionResult {
+    AssertionResult { index, kind, verdict, path: path.clone(), explanation: explanation.clone() }
+}
+
+priv fn redaction_marker() -> str { bloodprobe.snapshot.SNAPSHOT_REDACTED }
+
+pub fn RegressionReport.serialize(report: RegressionReport) -> str { std.json.encode(report) }

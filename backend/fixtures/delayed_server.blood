@@ -1,0 +1,28 @@
+namespace bloodprobe.delayedfixture
+
+// A deliberately silent loopback TCP fixture. The BloodProbe client must time
+// out while waiting for response headers; the next accept remains available.
+pub fn delayed_server() needs { std.sys.Host, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), 18089u16),
+        std.sys.ListenOptions { backlog: 16i32 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = std.bytes.Bytes.with_capacity(1024u64)
+    let read = std.sys.Net.recv(peer, mut request)?
+    if read > 0u64 {
+        // Do not send response headers. The API capture's 5 second header
+        // deadline closes this socket, waking the read below with EOF.
+        let closed = false
+        while !closed {
+            let more = std.bytes.Bytes.with_capacity(1024u64)
+            if std.sys.Net.recv(peer, mut more)? == 0u64 { closed = true }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Host, std.sys.Net } fails { std.sys.IoError } {
+    delayed_server()?
+}

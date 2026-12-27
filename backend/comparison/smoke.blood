@@ -1,0 +1,17 @@
+namespace bloodprobe.comparison
+
+pub fn main() fails { std.sys.IoError, bloodprobe.snapshot.SnapshotError, CompareError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let baseline_result = bloodprobe.execution.execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/ok", headers: [], body: .None,
+        }, bloodprobe.execution.HttpExecutionConfig.default())
+        let candidate_result = bloodprobe.execution.execute(bloodprobe.core.TestRequest {
+            method: .Get, url: "http://127.0.0.1:18088/fixtures/json", headers: [], body: .None,
+        }, bloodprobe.execution.HttpExecutionConfig.default())
+        let baseline = bloodprobe.snapshot.Snapshot.create("f04-before", 1, baseline_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let candidate = bloodprobe.snapshot.Snapshot.create("f04-after", 2, candidate_result, bloodprobe.snapshot.RedactionConfig.default())?
+        let differences = compare(baseline, candidate, CompareOptions.default(), bloodprobe.snapshot.RedactionConfig.default())?
+        assert differences.len() > 0
+        std.sys.Stdio.write_out("BloodProbe HTTP-to-snapshot-to-diff smoke passed (${differences.len()} differences)\n")?
+    }
+}

@@ -1,0 +1,30 @@
+namespace bloodprobe.snapshot.files
+
+pub fn export_file(
+    path: str,
+    snapshot: bloodprobe.snapshot.Snapshot,
+    redaction: bloodprobe.snapshot.RedactionConfig,
+    limits: bloodprobe.snapshot.SnapshotLimits,
+) needs { std.sys.Fs } fails { bloodprobe.snapshot.SnapshotError, std.sys.IoError } {
+    let text = bloodprobe.snapshot.Snapshot.serialize(snapshot, redaction, limits)?
+    let lock_path = "${path}.bloodprobe-lock"
+    std.sys.Fs.with_lock(lock_path, .Exclusive) {
+        if std.sys.Fs.exists(path)? { fail bloodprobe.snapshot.SnapshotError.BaselineExists }
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write(path, bytes)?
+    }?
+}
+
+pub fn import_file(
+    path: str,
+    redaction: bloodprobe.snapshot.RedactionConfig,
+    limits: bloodprobe.snapshot.SnapshotLimits,
+) -> bloodprobe.snapshot.Snapshot needs { std.sys.Fs } fails { bloodprobe.snapshot.SnapshotError, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.len > limits.max_bytes {
+        fail bloodprobe.snapshot.SnapshotError.TooLarge { max_bytes: limits.max_bytes, actual_bytes: stat.len }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, limits.max_bytes)?
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => fail bloodprobe.snapshot.SnapshotError.InvalidUtf8 }
+    bloodprobe.snapshot.Snapshot.deserialize(text, redaction, limits)?
+}

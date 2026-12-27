@@ -1,0 +1,293 @@
+namespace bloodprobe.comparison
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DifferenceKind {
+    StatusCode,
+    HeaderAdded,
+    HeaderRemoved,
+    HeaderChanged,
+    BodyChanged,
+    JsonFieldAdded,
+    JsonFieldRemoved,
+    ArrayItemAdded,
+    ArrayItemRemoved,
+    JsonValueChanged,
+    JsonTypeChanged,
+    JsonDuplicateKeys,
+    BodyFormatChanged,
+    OutcomeChanged,
+    ExecutionErrorChanged,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Difference {
+    pub kind: DifferenceKind
+    pub path: str
+    pub before: Option<str>
+    pub after: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompareOptions {
+    pub ignored_paths: Vec<str> = []
+    pub ignored_headers: Vec<str> = []
+    pub max_depth: u64 = 64
+    pub max_input_bytes: u64 = 16_777_216
+    pub max_differences: u64 = 1000
+}
+
+pub fn CompareOptions.default() -> CompareOptions { CompareOptions {} }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CompareError {
+    InvalidSnapshot,
+    MalformedJson { side: u8 },
+    InputTooLarge { max_bytes: u64, actual_bytes: u64 },
+    DepthLimit { max_depth: u64 },
+    DifferenceLimit { max_differences: u64 },
+}
+
+struct JsonEntry { key: str, raw: str }
+
+pub fn compare(
+    move baseline: bloodprobe.snapshot.Snapshot,
+    move candidate: bloodprobe.snapshot.Snapshot,
+    options: CompareOptions,
+    redaction: bloodprobe.snapshot.RedactionConfig,
+) -> Vec<Difference> fails { CompareError } {
+    let baseline_size = std.json.encode(baseline).len
+    let candidate_size = std.json.encode(candidate).len
+    if baseline_size > options.max_input_bytes {
+        fail CompareError.InputTooLarge { max_bytes: options.max_input_bytes, actual_bytes: baseline_size }
+    }
+    if candidate_size > options.max_input_bytes {
+        fail CompareError.InputTooLarge { max_bytes: options.max_input_bytes, actual_bytes: candidate_size }
+    }
+    let redaction_limits = bloodprobe.snapshot.SnapshotLimits { max_bytes: options.max_input_bytes }
+    let left = try { bloodprobe.snapshot.Snapshot.redacted(move baseline, redaction, redaction_limits)? } catch {
+        bloodprobe.snapshot.SnapshotError.InvalidIdentifier => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidData => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidJson => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidUtf8 => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidSensitiveJson => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.UnsupportedVersion { .. } => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.TooLarge { .. } => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.BaselineExists => fail CompareError.InvalidSnapshot,
+    }
+    let right = try { bloodprobe.snapshot.Snapshot.redacted(move candidate, redaction, redaction_limits)? } catch {
+        bloodprobe.snapshot.SnapshotError.InvalidIdentifier => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidData => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidJson => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidUtf8 => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.InvalidSensitiveJson => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.UnsupportedVersion { .. } => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.TooLarge { .. } => fail CompareError.InvalidSnapshot,
+        bloodprobe.snapshot.SnapshotError.BaselineExists => fail CompareError.InvalidSnapshot,
+    }
+    let differences: Vec<Difference> = []
+    match (left.outcome, right.outcome) {
+        (.Response(a), .Response(b)) => {
+            if a.status_code != b.status_code {
+                push_difference(mut differences, options, Difference { kind: .StatusCode, path: "/response/status_code", before: .Some(std.text.show(a.status_code)), after: .Some(std.text.show(b.status_code)) })?
+            }
+            compare_headers(mut differences, a.headers, b.headers, options)?
+            compare_bodies(mut differences, a.body, b.body, options)?
+        },
+        (.Failed(a), .Failed(b)) => {
+            if a != b {
+                push_difference(mut differences, options, Difference { kind: .ExecutionErrorChanged, path: "/outcome/error", before: .Some(std.text.show(a)), after: .Some(std.text.show(b)) })?
+            }
+        },
+        (.Response(_), .Failed(error)) => push_difference(mut differences, options, Difference { kind: .OutcomeChanged, path: "/outcome", before: .Some("response"), after: .Some(std.text.show(error)) })?,
+        (.Failed(error), .Response(_)) => push_difference(mut differences, options, Difference { kind: .OutcomeChanged, path: "/outcome", before: .Some(std.text.show(error)), after: .Some("response") })?,
+    }
+    differences
+}
+
+priv fn ignored_path(path: str, options: CompareOptions) -> bool {
+    for i in 0..options.ignored_paths.len() {
+        let ignored = options.ignored_paths[i]
+        if path == ignored || path.starts_with("${ignored}/") { return true }
+    }
+    false
+}
+
+priv fn push_difference(mut differences: Vec<Difference>, options: CompareOptions, move difference: Difference) fails { CompareError } {
+    if ignored_path(difference.path, options) { return }
+    if differences.len() >= options.max_differences {
+        fail CompareError.DifferenceLimit { max_differences: options.max_differences }
+    }
+    differences.push(move difference)
+}
+
+priv fn pointer_escape(value: str) -> str {
+    value.replace("~", "~0").replace("/", "~1")
+}
+
+priv fn header_ignored(name: str, options: CompareOptions) -> bool {
+    for i in 0..options.ignored_headers.len() {
+        if std.text.eq_ignore_ascii_case(name, options.ignored_headers[i]) { return true }
+    }
+    false
+}
+
+priv fn header_names(headers: Vec<bloodprobe.core.Header>, other: Vec<bloodprobe.core.Header>, options: CompareOptions) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..headers.len() {
+        let name = std.text.lower(headers[i].name)
+        if !header_ignored(name, options) && !names.contains(name) { names.push(name) }
+    }
+    for i in 0..other.len() {
+        let name = std.text.lower(other[i].name)
+        if !header_ignored(name, options) && !names.contains(name) { names.push(name) }
+    }
+    names.sort()
+    names
+}
+
+priv fn header_values(headers: Vec<bloodprobe.core.Header>, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) { values.push(headers[i].value.clone()) }
+    }
+    values
+}
+
+priv fn compare_headers(mut differences: Vec<Difference>, before: Vec<bloodprobe.core.Header>, after: Vec<bloodprobe.core.Header>, options: CompareOptions) fails { CompareError } {
+    let names = header_names(before, after, options)
+    for i in 0..names.len() {
+        let name = names[i]
+        let a = header_values(before, name)
+        let b = header_values(after, name)
+        let path = "/response/headers/${pointer_escape(name)}"
+        if a.len() == 0 {
+            push_difference(mut differences, options, Difference { kind: .HeaderAdded, path, before: .None, after: .Some(std.json.encode(b)) })?
+        } else if b.len() == 0 {
+            push_difference(mut differences, options, Difference { kind: .HeaderRemoved, path, before: .Some(std.json.encode(a)), after: .None })?
+        } else if a != b {
+            push_difference(mut differences, options, Difference { kind: .HeaderChanged, path, before: .Some(std.json.encode(a)), after: .Some(std.json.encode(b)) })?
+        }
+    }
+}
+
+priv fn compare_bodies(mut differences: Vec<Difference>, before: str, after: str, options: CompareOptions) fails { CompareError } {
+    let a = before.trim()
+    let b = after.trim()
+    let a_json = looks_json(a)
+    let b_json = looks_json(b)
+    if a_json && b_json {
+        let left = std.json.Cursor.new(before)
+        let right = std.json.Cursor.new(after)
+        try { compare_json(mut differences, left, right, "/response/body", 0, options)? } catch {
+            std.json.Bad { .. } => fail CompareError.MalformedJson { side: 2 },
+            std.Malformed { .. } => fail CompareError.MalformedJson { side: 2 },
+            _ => ?,
+        }
+    } else if a_json || b_json {
+        push_difference(mut differences, options, Difference { kind: .BodyFormatChanged, path: "/response/body", before: .Some(if a_json { "json" } else { "text" }), after: .Some(if b_json { "json" } else { "text" }) })?
+    } else if before != after {
+        push_difference(mut differences, options, Difference { kind: .BodyChanged, path: "/response/body", before: .Some("[text body omitted]"), after: .Some("[text body omitted]") })?
+    }
+}
+
+priv fn looks_json(text: str) -> bool {
+    if text.is_empty() { return false }
+    let first = text[0..1]
+    first == "{" || first == "[" || first == "\"" || first == "-" ||
+    (first >= "0" && first <= "9") || text == "null" || text == "true" || text == "false"
+}
+
+priv fn entries(cursor: std.json.Cursor) -> Vec<JsonEntry> fails { std.json.Bad, std.Malformed } {
+    let result: Vec<JsonEntry> = []
+    let iter = cursor
+    loop {
+        match iter.next_field()? {
+            .None => break,
+            .Some(field) => result.push(JsonEntry { key: std.json.key_str(field.key_raw)?, raw: std.text.from_utf8_slice(field.value.raw()?)? }),
+        }
+    }
+    result.sort_by { (a: JsonEntry, b: JsonEntry) -> Ordering => a.key.cmp(b.key) }
+    result
+}
+
+priv fn has_duplicate(values: Vec<JsonEntry>) -> bool {
+    for i in 1..values.len() {
+        if values[i - 1].key == values[i].key { return true }
+    }
+    false
+}
+
+priv fn compare_json(mut differences: Vec<Difference>, before: std.json.Cursor, after: std.json.Cursor, path: str, depth: u64, options: CompareOptions) fails { CompareError, std.json.Bad, std.Malformed } {
+    if depth > options.max_depth { fail CompareError.DepthLimit { max_depth: options.max_depth } }
+    let before_kind = before.kind()?
+    let after_kind = after.kind()?
+    if before_kind != after_kind {
+        push_difference(mut differences, options, Difference { kind: .JsonTypeChanged, path: path.clone(), before: .Some(std.text.show(before_kind)), after: .Some(std.text.show(after_kind)) })?
+        return
+    }
+    match before_kind {
+        .Object => {
+            let a = entries(before)?
+            let b = entries(after)?
+            let a_duplicate = has_duplicate(a)
+            let b_duplicate = has_duplicate(b)
+            if a_duplicate || b_duplicate {
+                push_difference(mut differences, options, Difference {
+                    kind: .JsonDuplicateKeys,
+                    path: path.clone(),
+                    before: .Some(if a_duplicate { "[duplicate keys]" } else { "[unique keys]" }),
+                    after: .Some(if b_duplicate { "[duplicate keys]" } else { "[unique keys]" }),
+                })?
+                return
+            }
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < a.len() || j < b.len() {
+                if i < a.len() && j < b.len() && a[i].key == b[j].key {
+                    let key = a[i].key
+                    if (i + 1 < a.len() && a[i + 1].key == key) || (j + 1 < b.len() && b[j + 1].key == key) {
+                        push_difference(mut differences, options, Difference { kind: .JsonDuplicateKeys, path: "${path}/${pointer_escape(key)}", before: .Some("[duplicate keys]"), after: .Some("[duplicate keys]") })?
+                        while i < a.len() && a[i].key == key { i += 1 }
+                        while j < b.len() && b[j].key == key { j += 1 }
+                    } else {
+                        let child_path = "${path}/${pointer_escape(key)}"
+                        let left = std.json.Cursor.new(a[i].raw)
+                        let right = std.json.Cursor.new(b[j].raw)
+                        compare_json(mut differences, left, right, child_path, depth + 1, options)?
+                        i += 1
+                        j += 1
+                    }
+                } else if i < a.len() && (j >= b.len() || a[i].key < b[j].key) {
+                    let key = a[i].key
+                    push_difference(mut differences, options, Difference { kind: .JsonFieldRemoved, path: "${path}/${pointer_escape(key)}", before: .Some(a[i].raw.clone()), after: .None })?
+                    i += 1
+                } else {
+                    let key = b[j].key
+                    push_difference(mut differences, options, Difference { kind: .JsonFieldAdded, path: "${path}/${pointer_escape(key)}", before: .None, after: .Some(b[j].raw.clone()) })?
+                    j += 1
+                }
+            }
+        },
+        .Array => {
+            let a = before
+            let b = after
+            let i: u64 = 0
+            loop {
+                let left = a.next_elem()?
+                let right = b.next_elem()?
+                match (left, right) {
+                    (.None, .None) => break,
+                    (.Some(x), .Some(y)) => compare_json(mut differences, x, y, "${path}/${i}", depth + 1, options)?,
+                    (.Some(x), .None) => push_difference(mut differences, options, Difference { kind: .ArrayItemRemoved, path: "${path}/${i}", before: .Some(std.text.from_utf8_slice(x.raw()?)?), after: .None })?,
+                    (.None, .Some(y)) => push_difference(mut differences, options, Difference { kind: .ArrayItemAdded, path: "${path}/${i}", before: .None, after: .Some(std.text.from_utf8_slice(y.raw()?)?) })?,
+                }
+                i += 1
+            }
+        },
+        _ => {
+            let a = std.text.from_utf8_slice(before.raw()?)?
+            let b = std.text.from_utf8_slice(after.raw()?)?
+            if a != b { push_difference(mut differences, options, Difference { kind: .JsonValueChanged, path: path.clone(), before: .Some(a), after: .Some(b) })? }
+        },
+    }
+}

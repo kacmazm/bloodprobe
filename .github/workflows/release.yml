@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without a leading v
+        required: true
+        default: 0.1.0
+        type: string
+      publish:
+        description: I approve publishing this public GitHub Release
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  security:
+    uses: ./.github/workflows/security-audit.yml
+    permissions:
+      contents: read
+
+  publish:
+    if: ${{ inputs.publish == true && github.ref == 'refs/heads/main' }}
+    needs: [verify, security]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Validate release version
+        run: |
+          printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+|\+[0-9A-Za-z.-]+)?$' || {
+            echo "Invalid release version" >&2
+            exit 2
+          }
+          if gh release view "v$RELEASE_VERSION" >/dev/null 2>&1; then
+            echo "A release with this tag already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+      - name: Build the static dashboard
+        working-directory: frontend
+        run: npm ci && npm run typecheck && npm run lint && npm test && npm run build
+      - name: Build the pinned Blood executable
+        run: |
+          docker compose build blood
+          mkdir -p dist
+          docker compose run --rm --workdir /workspace/backend blood blood build bloodprobe.main -o /workspace/dist/bloodprobe
+      - name: Package and verify the release
+        run: |
+          scripts/package-release.sh ./dist/bloodprobe
+          (cd dist && sha256sum -c "bloodprobe-v${RELEASE_VERSION}-linux-amd64.tar.gz.sha256")
+          docker build -f packaging/runtime-test.Dockerfile --build-arg "ARCHIVE=dist/bloodprobe-v${RELEASE_VERSION}-linux-amd64.tar.gz" -t bloodprobe-release-runtime .
+          docker run --rm bloodprobe-release-runtime
+      - name: Publish the approved GitHub Release
+        run: |
+          gh release create "v${RELEASE_VERSION}" \
+            "dist/bloodprobe-v${RELEASE_VERSION}-linux-amd64.tar.gz" \
+            "dist/bloodprobe-v${RELEASE_VERSION}-linux-amd64.tar.gz.sha256" \
+            --title "BloodProbe v${RELEASE_VERSION}" \
+            --notes-file docs/release-notes-v0.1.0.md
